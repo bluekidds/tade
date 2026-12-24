@@ -1,0 +1,12 @@
+/tade
+/tade.exe
+/tade-net
+graphify-out/
+mac/build/
+mac/.build/
+*.tar.gz
+.DS_Store
+/tmp/
+web_token
+budget.json
+dist/

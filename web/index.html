@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>tade</title>
+<style>
+:root{--bg:#0d1014;--panel:#12161c;--panel2:#171c24;--line:#232a35;--fg:#d7dde6;--dim:#8590a0;--mute:#5b6678;--acc:#7aa2ff;
+--ok:#3fb950;--warn:#e3b341;--err:#f85149;--work:#58a6ff;--done:#6e7681;--r:8px;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+button,input{font:inherit;color:inherit}
+#app{display:grid;grid-template-columns:330px 1fr;height:100%}
+aside{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.top{padding:12px 12px 8px;display:flex;flex-direction:column;gap:8px;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600;letter-spacing:.2px}
+.brand small{color:var(--mute);font-weight:400;margin-left:auto;font-size:11px}
+.logo{width:18px;height:18px;border-radius:5px;background:linear-gradient(135deg,#7aa2ff,#a78bfa)}
+#q{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:7px 10px;outline:none}
+#q:focus{border-color:var(--acc)}
+#bud{display:none;font-size:11px;color:var(--dim)}
+#bud .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:4px}
+#bud .bar i{display:block;height:100%;background:var(--ok)}
+#list{overflow:auto;flex:1;padding:6px 6px 24px}
+.grp{margin-top:6px}
+.gh{display:flex;align-items:center;gap:6px;padding:5px 8px;color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px;cursor:pointer;user-select:none;border-radius:6px}
+.gh:hover{background:var(--panel2)}
+.gh .ch{display:inline-block;transition:transform .12s;font-size:9px}
+.grp.c .ch{transform:rotate(-90deg)}.grp.c .gb{display:none}
+.gh .n{margin-left:auto;background:var(--panel2);border-radius:9px;padding:0 7px;color:var(--dim)}
+.grp.need>.gh{color:var(--warn)}.grp.need>.gh .n{background:rgba(227,179,65,.16);color:var(--warn)}
+.sub{padding-left:10px}
+.sub>.gh{text-transform:none;letter-spacing:0;font-size:12px;color:var(--mute)}
+.it{display:grid;grid-template-columns:10px 1fr auto;gap:2px 9px;align-items:center;padding:7px 9px;border-radius:var(--r);cursor:pointer;border:1px solid transparent}
+.it:hover{background:var(--panel2)}
+.it.sel{background:#1b2230;border-color:#2b3548}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok)}
+.dot.waiting{background:var(--warn);box-shadow:0 0 0 3px rgba(227,179,65,.18);animation:p 1.6s infinite}
+.dot.working{background:var(--work)}.dot.error{background:var(--err)}.dot.done{background:var(--done)}
+@keyframes p{50%{box-shadow:0 0 0 5px rgba(227,179,65,0)}}
+.nm{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nm em{font-style:normal;color:var(--mute);font-weight:400;margin-left:6px;font-size:11px}
+.ctx{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+.mb{width:34px;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+.mb i{display:block;height:100%;background:var(--ok)}
+.mb.m i{background:var(--warn)}.mb.h i{background:var(--err)}
+.ti{grid-column:2/4;color:var(--mute);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.head{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel);min-height:48px}
+.head h2{margin:0;font-size:14px;font-weight:600}
+.head .meta{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{font-size:11px;border:1px solid var(--line);border-radius:9px;padding:1px 8px;color:var(--dim)}
+.pill.ro{color:var(--warn);border-color:rgba(227,179,65,.4)}
+#back{display:none;background:none;border:0;color:var(--acc);padding:4px 6px;cursor:pointer}
+#scr{flex:1;overflow:auto;margin:0;padding:12px 14px;font:12px/1.4 var(--mono);white-space:pre-wrap;word-break:break-all;background:#0a0d11;color:#cbd2dc}
+.empty{margin:auto;color:var(--mute);text-align:center;padding:30px}
+.bar2{display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px;border-top:1px solid var(--line);background:var(--panel);padding-bottom:max(8px,env(safe-area-inset-bottom))}
+#msg{flex:1;min-width:140px;background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:8px 10px;outline:none}
+#msg:focus{border-color:var(--acc)}
+.b{background:var(--panel2);border:1px solid var(--line);border-radius:var(--r);padding:7px 11px;cursor:pointer;white-space:nowrap}
+.b:hover:not(:disabled){border-color:#3a475d}.b:disabled,#msg:disabled{opacity:.4;cursor:not-allowed}
+.b.go{background:var(--acc);border-color:var(--acc);color:#0b1020;font-weight:600}
+.b.ok{background:rgba(63,185,80,.16);border-color:rgba(63,185,80,.5);color:#7ee787;font-weight:600}
+.keys{display:flex;gap:6px}
+#err{position:fixed;right:12px;bottom:12px;background:#3a1618;border:1px solid var(--err);color:#ffb4ae;padding:8px 12px;border-radius:var(--r);display:none;max-width:80vw}
+@media(max-width:760px){
+#app{grid-template-columns:1fr}
+aside{border-right:0}main{display:none}
+#app.v aside{display:none}#app.v main{display:flex}
+#back{display:inline-block}}
+</style>
+</head>
+<body>
+<div id="app">
+<aside>
+ <div class="top">
+  <div class="brand"><span class="logo"></span>tade<small id="cnt"></small></div>
+  <input id="q" placeholder="Filter agents…" autocomplete="off" spellcheck="false">
+  <div id="bud"></div>
+ </div>
+ <div id="list"></div>
+</aside>
+<main>
+ <div class="head"><button id="back">‹ Agents</button><span id="hd" class="meta">Select an agent</span></div>
+ <pre id="scr"><div class="empty">Pick an agent on the left.<br>“Needs you” shows everyone waiting for input.</div></pre>
+ <div class="bar2">
+  <input id="msg" placeholder="Send to agent… (Enter)" autocomplete="off" disabled>
+  <button class="b go" id="snd" disabled>Send</button>
+  <button class="b ok" id="apr" disabled title="Sends Enter — accepts the highlighted option">Approve ↵</button>
+  <span class="keys">
+   <button class="b" data-k="Enter" disabled>Enter</button><button class="b" data-k="Escape" disabled>Esc</button>
+   <button class="b" data-k="C-c" disabled>^C</button><button class="b" data-k="Up" disabled>↑</button><button class="b" data-k="Down" disabled>↓</button>
+  </span>
+ </div>
+</main>
+</div>
+<div id="err"></div>
+<script>
+(()=>{
+const $=s=>document.querySelector(s);
+let tok=new URLSearchParams(location.search).get('token')||sessionStorage.getItem('tade_token')||'';
+if(tok){sessionStorage.setItem('tade_token',tok);history.replaceState(null,'',location.pathname)}
+const H={Authorization:'Bearer '+tok};
+let agents=[],sel=localStorage.getItem('tade_sel')||'',coll=JSON.parse(localStorage.getItem('tade_coll')||'{}'),filt='',busy=false;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function err(m){const e=$('#err');e.textContent=m;e.style.display='block';clearTimeout(err.t);err.t=setTimeout(()=>e.style.display='none',4000)}
+async function api(p,o){const r=await fetch(p,Object.assign({headers:H},o));if(r.status==401){err('Unauthorized — open the URL printed by `tade web`');throw 0}
+ if(!r.ok){let t='';try{t=(await r.json()).error}catch(e){}throw new Error(t||r.status)}return r.json()}
+const key=a=>a.name;
+const cur=()=>agents.find(a=>key(a)==sel);
+function ctxBar(a){const p=a.ctx&&a.ctx.pct;if(p==null||p<0)return'<span class="ctx">—</span>';
+ const c=p>80?'h':p>=60?'m':'';return`<span class="ctx"><span class="mb ${c}"><i style="width:${Math.min(100,p)}%"></i></span>${Math.round(p)}%</span>`}
+function item(a){return`<div class="it${key(a)==sel?' sel':''}" data-n="${esc(key(a))}"><span class="dot ${esc(a.state)}"></span>
+<span class="nm">${esc(a.name)}<em>${esc(a.agent)}${a.ext?' · linked':''}</em></span>${ctxBar(a)}<span class="ti">${esc(a.title||a.dir||'')}</span></div>`}
+function grp(id,title,n,body,cls,sub){const c=coll[id];return`<div class="grp ${cls||''}${sub?' sub':''}${c?' c':''}" data-g="${esc(id)}"><div class="gh"><span class="ch">▼</span>${esc(title)}<span class="n">${n}</span></div><div class="gb">${body}</div></div>`}
+function render(){
+ const f=filt.toLowerCase();
+ const vis=agents.filter(a=>!f||[a.name,a.title,a.project,a.host,a.agent,a.state].join(' ').toLowerCase().includes(f));
+ const need=vis.filter(a=>a.state=='waiting'||a.state=='error');
+ let h='';
+ if(need.length)h+=grp('_need','Needs you',need.length,need.map(item).join(''),'need');
+ const rest=vis.filter(a=>!need.includes(a)),hosts={};
+ rest.forEach(a=>{const hn=a.host||'local',pj=(a.project||a.dir||'').split('/').filter(Boolean).pop()||'—';((hosts[hn]=hosts[hn]||{})[pj]=hosts[hn][pj]||[]).push(a)});
+ Object.keys(hosts).sort((x,y)=>x=='local'?-1:y=='local'?1:x.localeCompare(y)).forEach(hn=>{
+  const ps=hosts[hn],cnt=Object.values(ps).reduce((s,l)=>s+l.length,0);
+  h+=grp('h:'+hn,hn,cnt,Object.keys(ps).sort().map(pj=>grp('p:'+hn+'/'+pj,pj,ps[pj].length,ps[pj].map(item).join(''),'',1)).join(''));
+ });
+ $('#list').innerHTML=h||'<div class="empty">No agents</div>';
+ const w=agents.filter(a=>a.state=='waiting').length;
+ $('#cnt').textContent=agents.length+' agents'+(w?' · '+w+' waiting':'');
+ document.title=(w?'('+w+') ':'')+'tade';
+}
+function setCtl(a){
+ const ok=!!a&&a.can_send;
+ ['#msg','#snd','#apr'].forEach(s=>$(s).disabled=!ok);
+ document.querySelectorAll('[data-k]').forEach(b=>b.disabled=!ok);
+ $('#apr').style.opacity=a&&a.state=='waiting'?1:.55;
+ $('#msg').placeholder=a&&!a.can_send?'Linked session — read-only':'Send to agent… (Enter)';
+}
+function head(){const a=cur();setCtl(a);
+ $('#hd').innerHTML=a?`<h2 style="display:inline">${esc(a.name)}</h2> <span class="pill">${esc(a.state)}</span> ${a.can_send?'':'<span class="pill ro">read-only</span>'} <span class="meta">${esc(a.model||a.agent)} · ${esc(a.dir||'')}</span>`:'Select an agent'}
+const C=[[0,0,0],[205,49,49],[13,188,121],[229,229,16],[36,114,200],[188,63,188],[17,168,205],[229,229,229],[102,102,102],[241,76,76],[35,209,139],[245,245,67],[59,142,234],[214,112,214],[41,184,219],[255,255,255]];
+function c256(n){if(n<16)return C[n];if(n>=232){const v=8+(n-232)*10;return[v,v,v]}n-=16;const l=[0,95,135,175,215,255];return[l[n/36|0],l[(n/6|0)%6],l[n%6]]}
+function ansi(s){let fg=null,bg=null,b=0,u=0,d=0,rv=0,o='',op=false;
+ const sty=()=>{let t='';let f=fg,g=bg;if(rv){[f,g]=[g||[10,13,17],f||[203,210,220]]}if(f)t+='color:rgb('+f+');';if(g)t+='background:rgb('+g+');';if(b)t+='font-weight:700;';if(d)t+='opacity:.65;';if(u)t+='text-decoration:underline;';return t};
+ const re=/\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]/g;let i=0,m;
+ const txt=t=>{if(!t)return;const st=sty();o+=st?'<span style="'+st+'">'+esc(t)+'</span>':esc(t)};
+ while(m=re.exec(s)){txt(s.slice(i,m.index));i=re.lastIndex;if(m[1]===undefined)continue;
+  const p=m[1]===''?[0]:m[1].split(';').map(Number);
+  for(let k=0;k<p.length;k++){const x=p[k];
+   if(x==0){fg=bg=null;b=u=d=rv=0}else if(x==1)b=1;else if(x==2)d=1;else if(x==4)u=1;else if(x==7)rv=1;else if(x==22){b=d=0}else if(x==24)u=0;else if(x==27)rv=0;
+   else if(x>=30&&x<=37)fg=C[x-30];else if(x>=90&&x<=97)fg=C[x-82];else if(x==39)fg=null;
+   else if(x>=40&&x<=47)bg=C[x-40];else if(x>=100&&x<=107)bg=C[x-92];else if(x==49)bg=null;
+   else if(x==38||x==48){let c=null;if(p[k+1]==5){c=c256(p[k+2]|0);k+=2}else if(p[k+1]==2){c=[p[k+2]|0,p[k+3]|0,p[k+4]|0];k+=4}if(x==38)fg=c;else bg=c}}}
+ txt(s.slice(i));return o}
+window._ansi=ansi;
+async function loadAgents(){try{const r=await api('/api/agents');agents=r.agents||[];
+ if(r.budget&&r.budget.limit>0){const b=$('#bud');b.style.display='block';const p=Math.min(100,r.budget.pct);
+  b.innerHTML=`Today $${r.budget.spent.toFixed(2)} / $${r.budget.limit.toFixed(0)} (${Math.round(r.budget.pct)}%)<div class="bar"><i style="width:${p}%;background:${p>=100?'var(--err)':p>=80?'var(--warn)':'var(--ok)'}"></i></div>`}
+ render();head()}catch(e){}}
+async function loadCap(){const a=cur();if(!a||busy)return;busy=true;
+ try{const r=await api('/api/capture?agent='+encodeURIComponent(a.name)+'&n=200');const s=$('#scr');
+  const stick=s.scrollHeight-s.scrollTop-s.clientHeight<40;s.innerHTML=ansi(r.text||'');if(stick)s.scrollTop=s.scrollHeight}catch(e){}busy=false}
+function pick(n){sel=n;localStorage.setItem('tade_sel',n);$('#app').classList.add('v');render();head();$('#scr').innerHTML='';loadCap()}
+$('#list').addEventListener('click',e=>{const g=e.target.closest('.gh');if(g){const id=g.parentNode.dataset.g;coll[id]=!coll[id];localStorage.setItem('tade_coll',JSON.stringify(coll));render();return}
+ const it=e.target.closest('.it');if(it)pick(it.dataset.n)});
+$('#back').onclick=()=>$('#app').classList.remove('v');
+$('#q').oninput=e=>{filt=e.target.value;render()};
+async function post(p,b){const a=cur();if(!a)return;try{await api(p,{method:'POST',headers:Object.assign({'Content-Type':'application/json'},H),body:JSON.stringify(Object.assign({agent:a.name},b))});setTimeout(loadCap,150)}catch(e){err(e.message||'failed')}}
+function sendMsg(){const m=$('#msg'),t=m.value;if(!t)return;m.value='';post('/api/send',{text:t})}
+$('#snd').onclick=sendMsg;
+$('#msg').onkeydown=e=>{if(e.key=='Enter'&&!e.isComposing)sendMsg()};
+$('#apr').onclick=()=>post('/api/key',{key:'Enter'});
+document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>post('/api/key',{key:b.dataset.k}));
+loadAgents();setInterval(loadAgents,2000);
+(function tick(){const a=cur();loadCap().finally(()=>setTimeout(tick,a&&a.ext?2500:1000))})();
+})();
+</script>
+</body>
+</html>

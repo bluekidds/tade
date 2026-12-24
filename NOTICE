@@ -1,0 +1,5 @@
+tade
+Copyright 2026 bluekidds
+
+The Mac app (mac/) uses SwiftTerm (MIT License, Copyright Miguel de Icaza),
+fetched at build time: https://github.com/migueldeicaza/SwiftTerm
