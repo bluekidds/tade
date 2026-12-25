@@ -1,45 +1,83 @@
 name: CI
 
+# Require one status on main: `gate`. The commands are in ci.sh and run the same way locally.
+
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  # one run per pull request, the newest wins; pushes to main never cancel each other
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  rules:
+    name: rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      mac: ${{ steps.changes.outputs.mac }}
+      scope: ${{ steps.changes.outputs.scope }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # no dependencies, so no go.sum
+      - name: What changed
+        id: changes
+        env: # only commit ids and ref names, never text somebody typed
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$PR_BASE ;;
+            push) base=$BEFORE ;;
+            *) if [ "$GITHUB_REF" = refs/heads/main ]; then base=HEAD^; else base=origin/main; fi ;;
+          esac
+          changes=$(sh ci.sh changes "$base")
+          echo "$changes"
+          echo "base=$base" >> "$GITHUB_ENV"
+          echo "$changes" >> "$GITHUB_OUTPUT"
+      - name: rules, gofmt, vet, cross build
+        run: sh ci.sh fast "$base"
+
   linux:
-    name: Linux (tags "${{ matrix.tags }}")
+    name: Linux tests
+    needs: rules
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        tags: ["", "tadenet"]
-    env:
-      GOTOOLCHAIN: go1.24.7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod # 1.24.7
-          cache: false # no dependencies, so no go.sum
+          go-version-file: go.mod
+          cache: false
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
-      - name: gofmt
-        run: |
-          out=$(gofmt -l .)
-          if [ -n "$out" ]; then echo "not gofmt-ed:"; echo "$out"; exit 1; fi
-      - name: vet
-        run: go vet -tags "${{ matrix.tags }}" ./...
       - name: test
-        run: go test -count=1 -tags "${{ matrix.tags }}" ./...
+        env:
+          EVENT: ${{ github.event_name }}
+          SCOPE: ${{ needs.rules.outputs.scope }}
+        run: sh ci.sh test-changed "$SCOPE"
 
   macos:
     name: Mac app
+    needs: rules
+    if: needs.rules.outputs.mac == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -47,5 +85,25 @@ jobs:
         with:
           persist-credentials: false
       - name: swift build
-        working-directory: mac
-        run: swift build -c release
+        run: sh ci.sh mac
+
+  gate:
+    name: gate
+    needs: [rules, linux, macos]
+    if: always() # a skipped required check would count as passed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          RULES: ${{ needs.rules.result }}
+          LINUX: ${{ needs.linux.result }}
+          MAC: ${{ needs.macos.result }}
+          MAC_NEEDED: ${{ needs.rules.outputs.mac }}
+          SCOPE: ${{ needs.rules.outputs.scope }}
+        run: sh ci.sh gate

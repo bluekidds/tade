@@ -369,7 +369,7 @@ Source: a review of the whole code with a knowledge graph (graphify: 2,128 nodes
 
 ### Repository
 - **OSS-13.** No personal data in tracked files: no real user, host, session or folder names, no home paths of a real person. A test checks every tracked file for the forms it can recognise: e-mail addresses, home paths, cloud session ids, private keys and API keys. Names are left to review.
-- **OSS-14.** `install.sh` works from a checkout with `dist/` (as today), without `dist/` but with Go (builds), and without both (downloads the release for this OS and CPU and checks it against `SHA256SUMS`; a mismatch installs nothing). A tag `v*` builds and publishes the release files. CI runs vet and tests on Linux and compiles the Mac app on macOS.
+- **OSS-14.** `install.sh` works from a checkout with `dist/` (as today), without `dist/` but with Go (builds), and without both (downloads the release for this OS and CPU and checks it against `SHA256SUMS`; a mismatch installs nothing). A tag `v*` builds and publishes the release files. CI runs vet and tests on Linux and compiles the Mac app on macOS (when, and from which script: AC-CI).
 - **OSS-15.** License Apache-2.0, `SECURITY.md` with an honest threat model, `CONTRIBUTING.md`, `CHANGELOG.md`, issue and pull request templates.
 - Code that nothing uses is removed: `reNonAlnum`, `parseTranscript`, `stateColor`, `Sidebar.visible`, test helpers `nlines` and `runSh`.
 - **OSS-16.** Text that ends in `;` (also `\;`) arrives unchanged: typed, pasted, or as an argument of a new agent, local and over ssh. (tmux reads a trailing `;` of an argument as a command separator.)
@@ -444,3 +444,24 @@ Problem (2026-12-24): macOS reported about 2 GB written to disk in about 5 hours
 - No other file is written by a tade that only watches: `tade watch` with nothing changing writes nothing but the small file's time.
 
 Tests: `disk_test.go` counts bytes and writes with made-up transcripts: many reads with no change; a cost that changes on every poll; growth in a transcript (sums right after a simulated kill and reload); the old one-file format; a one-shot `tade ctx` saves at its end; `tade agents` never writes the big file.
+
+## AC-CI — the written rules are checks (2026-12-25)
+
+Why: rules that only stand in AGENTS.md are followed by whoever reads them. A test once turned a requirement that was not met into a skip, and the suite was green.
+
+`sh ci.sh` is the one entry point, the same locally and in CI (`rules`, `fast`, `test [tags]`, `test-full`, `mac`, `all`). The rules are in `ci/` and are not part of the tade binary. They compare the working tree with the merge base of `origin/main` (or a given ref). Each failure names a file and line and what to do instead.
+
+| # | Criterion | Test |
+|---|---|---|
+| AC-CI1 | A change to product code (non-test `*.go`, `web/`, `mac/Sources`) fails without a new line in SPEC.md and in a test file. A commit with the trailer `No-Behavior-Change: <reason>` excuses the files only it touches, and is printed. | `TestCIProductNeedsSpecAndTest`, `TestCINoBehaviorChangeTrailer` |
+| AC-CI2 | Every test, subtest and test file named in SPEC.md exists, and a new row of a criteria table names a test. | `TestCISpecNamesExist`, `TestCINewCriterionNamesATest` |
+| AC-CI3 | A new test skip, `continue-on-error`, or `\|\| true` after a test command fails unless the line says `skip-ok: <reason>`. | `TestCIAddedSkipFails` |
+| AC-CI4 | go.mod requires nothing, and go.mod, ci.sh, build.sh, install.sh and the workflows name one Go version. | `TestCIOneToolchainNoModules` |
+| AC-CI5 | The job `gate` fails unless every job that had to run passed. On a draft pull request the tests do not run and `gate` fails, so a draft can not pass it. It waits for every job, always runs, and no script in a workflow has GitHub text substituted into it. | `TestCIGate`, `TestCIWorkflowShape` |
+| AC-CI6 | CI builds the Mac app when something other than a document under `mac/`, or `.github/workflows/ci.yml`, or `ci.sh` differs from the base, and not otherwise. | `TestCIMacChanged`, `TestCIBaseRef` |
+| AC-CI7 | The tests run in several processes at once, each with its own `TMPDIR` and `TMUX_TMPDIR`; afterwards only the tmux servers in those folders are ended. Every test the binary lists is run: one that reports neither pass, fail nor skip, or a process that ends with an error, fails the run. Nothing is retried. The output of a failing process is printed in full, and every skip with its reason. | `TestCIPackKeepsEveryTest`, `TestCIJudge`, `TestCIRunnerRedCases` |
+| AC-CI8 | A test marked `//ci:serial <reason>` runs alone, after the others. | `TestCITestSelection` |
+| AC-CI9 | `test tadenet`, what a pull request runs for that variant, is the tests that exist only with the tag; the files that differ by tag are the three it was decided on. `test-full` runs both variants completely, and CI does that on main and for releases. | `TestCITadenetSubsetIsEnough`, `TestCITestSelection` |
+| AC-CI10 | When only documents differ from the base (`*.md`, `LICENSE`, `docs/` without scripts), only the tests that read documents run; when besides those only `mac/` differs, also the tests that read `mac/`. Anything else, or no difference at all, runs everything. `gate` fails when this is not known. | `TestCIScope`, `TestCITestSelection`, `TestCIGate` |
+
+Making `gate` a required check on `main` is a repository setting, not a file in the repository.

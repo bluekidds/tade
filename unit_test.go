@@ -308,10 +308,13 @@ func TestParseOutside(t *testing.T) {
 }
 
 // B1: running the real discover script over a symlinked tmp dir lists each pane once.
+//
+//ci:serial its server has to be in the shared /tmp/tmux-<uid>, which tests of external sessions scan
 func TestDiscoverScriptSymlinkedTmp(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}
+	t.Setenv("TMUX_TMPDIR", "/tmp") // the point is two names for /tmp, also when the runner set another
 	sockName := fmt.Sprintf("dupsrv%d", os.Getpid())
 	exec.Command("tmux", "-L", sockName, "new-session", "-d", "-s", "dupwork", "sleep 30").Run()
 	defer exec.Command("tmux", "-L", sockName, "kill-server").Run()

@@ -8,8 +8,7 @@ You need Go 1.24 or newer, tmux and git. The Mac app also needs Xcode or the Com
 
 ```sh
 sh build.sh                                        # ./tade and ./tade-net
-GOTOOLCHAIN=go1.24.7 go test -count=1 ./...
-GOTOOLCHAIN=go1.24.7 go test -count=1 -tags tadenet ./...
+sh ci.sh all                                       # every check CI runs (ci.sh says how to run one part)
 sh mac/build.sh --no-open                          # on a Mac; quits a running Tade.app
 ```
 
@@ -19,13 +18,11 @@ To try a build next to a tade you are using, give it its own state and tmux serv
 TADE_HOME=/tmp/tade-try TADE_SOCKET=try ./tade
 ```
 
+Tests run in parallel processes, each with its own tmux servers; one that measures the machine or needs a shared place says so with `//ci:serial <reason>` (SPEC AC-CI).
+
 ## What a change needs
 
-1. An acceptance criterion in [SPEC.md](SPEC.md) that says what the user can now rely on.
-2. A test that fails without the change.
-3. `gofmt`, `go vet` with and without `-tags tadenet`, and the whole test suite passing.
-4. No third-party Go packages.
-5. Made-up names in tests and docs: no real hosts, folders, users or conversations.
+An acceptance criterion in [SPEC.md](SPEC.md) that says what the user can now rely on, a test that fails without the change, and `sh ci.sh all` passing. Use made-up names in tests and docs: no real hosts, folders, users or conversations. A draft pull request only gets the quick checks; the tests run once it is ready for review.
 
 Rules that are not up for trade: tade never kills, renames or types into a session it did not start unless the user asks, and it never deletes work that is not committed.
 

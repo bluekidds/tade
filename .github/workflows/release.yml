@@ -25,9 +25,7 @@ jobs:
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
       - name: test
-        run: |
-          go test -count=1 ./...
-          go test -count=1 -tags tadenet ./...
+        run: sh ci.sh test-full
 
   release:
     needs: test
