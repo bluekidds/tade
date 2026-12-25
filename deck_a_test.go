@@ -117,6 +117,7 @@ func TestAC29_NoPoolBeforeFirstAgentAndSidebarRSS(t *testing.T) {
 	_ = sock
 }
 
+//ci:serial 50 ms from tmux start to the first frame; beside the other tests it reaches 52 ms on 2 CPUs
 func TestAC29_FirstFrameFast(t *testing.T) {
 	needTmux(t)
 	sock := privateTmux(t, "ff")

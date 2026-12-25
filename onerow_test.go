@@ -466,14 +466,14 @@ func TestOneRowResumeReplacesFinished(t *testing.T) {
 		return strings.TrimSpace(e.tmux("show-options", "-p", "-q", "-v", "-t", pane, "@tade_"+k))
 	}
 	start := func(pane string) string { return e.tmux("display-message", "-p", "-t", pane, "#{pane_start_command}") }
-	rows := func() int {
-		n := 0
-		for _, l := range strings.Split(e.tmux("list-panes", "-a", "-F", "#{@tade_name}"), "\n") {
-			if l != "" {
-				n++
+	rows := func() int { // by pane id: a window linked into a second session is listed once per session
+		named := map[string]bool{}
+		for _, l := range strings.Split(e.tmux("list-panes", "-a", "-F", "#{pane_id} #{@tade_name}"), "\n") {
+			if f := strings.Fields(l); len(f) == 2 {
+				named[f[0]] = true
 			}
 		}
-		return n
+		return len(named)
 	}
 	finish := func(pane string) {
 		pid := strings.TrimSpace(e.tmux("display-message", "-p", "-t", pane, "#{pane_pid}"))
