@@ -756,3 +756,61 @@ func TestIsClaudeNativeInstall(t *testing.T) {
 		}
 	}
 }
+
+// A process that has ended but was not collected by its parent (a zombie) counts as gone, though kill -0 succeeds.
+func TestZombieCountsAsGone(t *testing.T) {
+	c := exec.Command("true")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Wait() }) // until then it stays a zombie
+	pid := c.Process.Pid
+	eventually(t, "zombie", func() bool {
+		out, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+		return strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+	})
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("kill -0: %v", err)
+	}
+	// the remote lines run in a local sh
+	fakeRun(t, func(_, script string) (string, error) {
+		out, err := exec.Command("sh", "-c", script).Output()
+		return string(out), err
+	})
+	oldW, oldP := protWait, protPoll
+	protWait, protPoll = 500*time.Millisecond, 20*time.Millisecond
+	defer func() { protWait, protPoll = oldW, oldP }()
+	for _, host := range []string{"", "mini"} {
+		if alive, err := aliveOn(host, pid); err != nil || alive {
+			t.Errorf("aliveOn(%q): %v %v", host, alive, err)
+		}
+		if err := waitGone(host, pid); err != nil {
+			t.Errorf("waitGone(%q): %v", host, err)
+		}
+		if pi, err := procInfoOn(host, pid); err != nil || !pi.gone {
+			t.Errorf("procInfoOn(%q): %+v %v", host, pi, err)
+		}
+		if alive, err := aliveOn(host, os.Getpid()); err != nil || !alive {
+			t.Errorf("aliveOn(%q) of a running process: %v %v", host, alive, err)
+		}
+	}
+
+	// Delete moves the files of a conversation whose session file names the zombie
+	dir := t.TempDir()
+	for k, v := range map[string]string{"TADE_CLAUDE_PROJECTS": "projects", "TADE_CLAUDE_SESSIONS": "sessions", "TADE_TRASH": "Trash", "TADE_HOME": "home"} {
+		t.Setenv(k, filepath.Join(dir, v))
+	}
+	transcript := filepath.Join(dir, "projects", "-enc", sidA+".jsonl")
+	_ = os.MkdirAll(filepath.Dir(transcript), 0o700)
+	_ = os.MkdirAll(filepath.Join(dir, "sessions"), 0o700)
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSessFile(t, filepath.Join(dir, "sessions"), sfx(pid, sidA, "", "interactive", "cli", time.Now()))
+	if _, _, _, err := runConv("", sidA, "move", ""); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	if _, err := os.Stat(transcript); !os.IsNotExist(err) {
+		t.Errorf("transcript still there: %v", err)
+	}
+}

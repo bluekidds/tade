@@ -758,6 +758,7 @@ func parseProcInfo(out string) (procInfo, error) {
 func remoteProcScript(pid int) string {
 	p := strconv.Itoa(pid)
 	return `command -v ps >/dev/null 2>&1 || exit 0; echo psok; if ps -p ` + p + ` >/dev/null 2>&1; then ` +
+		`case "$(ps -o stat= -p ` + p + ` 2>/dev/null)" in Z*) echo gone; exit 0;; esac; ` + // ended: see isZombie
 		`printf 'L|'; LC_ALL=C TZ=UTC ps -o lstart= -p ` + p + `; printf 'C|'; ps -o command= -p ` + p + `; else echo gone; fi; true`
 }
 
@@ -784,7 +785,7 @@ func procInfoOn(host string, pid int) (procInfo, error) {
 	if err != nil {
 		return procInfo{}, err
 	}
-	if cmd == "" {
+	if cmd == "" || isZombie(pid) {
 		return procInfo{gone: true}, nil
 	}
 	ls, err := ps("lstart")
@@ -875,6 +876,13 @@ func readSessionOn(host string, pid int) (sessEntry, error) {
 	return es[0], nil
 }
 
+// isZombie: the process has ended and only waits for its parent to collect it, so it holds no files and writes
+// nothing, though kill -0 still succeeds. When ps can not tell, it is not one.
+func isZombie(pid int) bool {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+}
+
 // aliveOn: (alive, nil), (false, nil) only when the pid is explicitly gone, else an error.
 // EPERM counts as alive.
 func aliveOn(host string, pid int) (bool, error) {
@@ -882,14 +890,15 @@ func aliveOn(host string, pid int) (bool, error) {
 		err := syscall.Kill(pid, 0)
 		switch err {
 		case nil, syscall.EPERM:
-			return true, nil
+			return !isZombie(pid), nil
 		case syscall.ESRCH:
 			return false, nil
 		}
 		return false, err
 	}
 	p := strconv.Itoa(pid)
-	out, err := protRunOn(host, "kill -0 "+p+" 2>/dev/null && echo alive || { ps -p "+p+" >/dev/null 2>&1 && echo alive || echo gone; }")
+	out, err := protRunOn(host, "if kill -0 "+p+" 2>/dev/null || ps -p "+p+" >/dev/null 2>&1; then "+
+		`case "$(ps -o stat= -p `+p+` 2>/dev/null)" in Z*) echo gone;; *) echo alive;; esac; else echo gone; fi`)
 	if err != nil {
 		return false, err
 	}

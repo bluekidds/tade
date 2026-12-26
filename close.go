@@ -125,7 +125,8 @@ other=" "
 for f in "$sd"/*.json; do
   [ -f "$f" ] || continue; p=${f##*/}; p=${p%.json}; case "$p" in ''|*[!0-9]*) continue;; esac
   kill -0 "$p" 2>/dev/null || ps -p "$p" >/dev/null 2>&1 || continue
-  grep -q "\"sessionId\" *: *\"$s\"" "$f" && fail live
+  # a zombie (stat Z) has ended: kill -0 still succeeds for it, but it holds nothing
+  if grep -q "\"sessionId\" *: *\"$s\"" "$f"; then case "$(ps -o stat= -p "$p" 2>/dev/null)" in Z*) continue;; *) fail live;; esac; fi
   other="$other$p "
 done
 all=$(ps -axww -o pid=,args= 2>/dev/null) || fail ps
