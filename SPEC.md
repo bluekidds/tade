@@ -595,7 +595,7 @@ These words stand in the row menu, the header's "…" menu and toolbar, the menu
 - After it: "Moved “<title>” to the Trash on <host>." No undo button; the text file says how to put it back.
 
 ### Engine
-- `tade close <ref> [--yes] [--pid N] [--json]` for every row. Without `--yes` nothing changes; `--json` answers `{"ref","pid","ask","question","undo","session_id","host","name"}`, `ask: false` when no question is needed. With `--yes` the state is read again; a changed pid is refused; a new reason to ask is refused too, unless `--pid` came from a question.
+- `tade close <ref> [--yes] [--pid N] [--json]` for every row. Without `--yes` nothing changes; `--json` answers `{"ref","pid","ask","question","undo","session_id","host","name"}`, `ask: false` when no question is needed. With `--yes` the state is read again; a changed pid is refused; a new reason to ask is refused too, unless `--pid` came from a question. A yes in the terminal sidebar reads the row again the same way and closes nothing when the process, the conversation or the reasons to ask changed (`TestSidebarCloseAnswerAfterRespawn`).
 - `tade delete <ref|session id> [--host H] [--yes] [--pid N] [--json]` in the same way.
 - `tade history resume … --name NAME` for Undo. `tade kill`, `--linked` and `tade hide` keep working as before.
 - Closed conversations are kept in `~/.tade/hidden.json` with `closed: true` (host, session id, time); they are not counted as hidden, and dropped after 30 days or when the conversation runs again.

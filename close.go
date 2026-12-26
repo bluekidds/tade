@@ -250,8 +250,9 @@ type closePlan struct {
 	proc            int // the agent's own process (0 = none)
 	ask, undo, said bool
 	question        string
-	running, app    bool   // a process runs; it has an entry in the Claude app
-	dirty, kept     string // the worktree with changes; after run, the one that stayed
+	running, app    bool     // a process runs; it has an entry in the Claude app
+	dirty, kept     string   // the worktree with changes; after run, the one that stayed
+	why             []string // the reasons to ask, without the wording
 	pane            Pane
 	stop            *stopPlan
 	item            elseItem
@@ -386,6 +387,12 @@ func planOwn(cfg Config, p Pane) (*closePlan, error) {
 	if !p.Dead {
 		state = closeState(cfg, p, c.proc, c.sid)
 	}
+	if state == "working" || state == "waiting" || state == "unknown" {
+		c.why = append(c.why, state)
+	}
+	if c.dirty != "" {
+		c.why = append(c.why, "changes in "+c.dirty)
+	}
 	q := ""
 	switch state {
 	case "working":
@@ -429,6 +436,10 @@ func planLinked(cfg Config, p Pane) (*closePlan, error) {
 	where := stopHost(p.Host)
 	if pl.server {
 		c.typ = rowConn
+		c.why = pl.names
+		if !pl.known {
+			c.why = []string{"conversations unknown"}
+		}
 		q := fmt.Sprintf("Disconnect %s on %s?", closeQ(c.name), where)
 		switch n := len(pl.names); {
 		case !pl.known:
@@ -452,7 +463,11 @@ func planLinked(cfg Config, p Pane) (*closePlan, error) {
 		}
 	}
 	q := fmt.Sprintf("Close %s on %s? tade did not start it. The copy in the other window ends.", closeQ(c.name), where)
-	switch closeState(cfg, p, c.pid, c.sid) {
+	state := closeState(cfg, p, c.pid, c.sid)
+	if state == "working" || state == "waiting" {
+		c.why = []string{state}
+	}
+	switch state {
 	case "working":
 		q += " Its current work is interrupted."
 	case "waiting":
@@ -517,6 +532,7 @@ func planElse(it elseItem) (*closePlan, error) {
 	q := fmt.Sprintf("Close %s on %s? tade did not start it. %s", closeQ(c.name), stopHost(it.rawHost), copyIn)
 	if it.Working {
 		q += " Its current work is interrupted."
+		c.why = []string{"working"}
 	}
 	if c.said {
 		q += " The conversation is saved; you can continue it from Past conversations."
@@ -634,6 +650,13 @@ func (c *closePlan) run() (string, error) {
 		msg += " Nothing had been said in it."
 	}
 	return msg + keptNote(c.kept) + still, nil
+}
+
+// covers reports whether a yes to the question of c is also a yes to closing what now describes: the same
+// process and conversation, and no new reason to ask.
+func (c *closePlan) covers(now *closePlan) bool {
+	return now.typ == c.typ && now.pid == c.pid && now.sid == c.sid &&
+		!slices.ContainsFunc(now.why, func(w string) bool { return !slices.Contains(c.why, w) })
 }
 
 func changedSince(ref string) error {

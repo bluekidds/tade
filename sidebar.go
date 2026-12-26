@@ -1223,6 +1223,25 @@ func (s *Sidebar) runClose(c *closePlan) {
 	}()
 }
 
+// runAnswered closes after a yes. What was asked about may be gone by now (its pane taken by a resumed
+// agent, say), so the row is planned again and only that fresh plan is run.
+func (s *Sidebar) runAnswered(c *closePlan) {
+	s.flash("… closing " + c.name)
+	ch, cfg := s.linkCh, s.cfg
+	go func() {
+		now, err := planClose(cfg, c.ref, "")
+		if err == nil && !c.covers(now) {
+			err = changedSince(c.ref)
+		}
+		if err != nil {
+			ch <- linkEvent{err: err}
+			return
+		}
+		msg, err := now.run()
+		ch <- linkEvent{ran: now, done: msg, err: err}
+	}()
+}
+
 // handleLinkedX answers "<name> was not started by tade: v close viewer · h remove · c close".
 func (s *Sidebar) handleLinkedX(k string) {
 	p := *s.askX
@@ -1256,7 +1275,7 @@ func (s *Sidebar) handleConfirm(k string) {
 		s.flash("✓ nothing was closed")
 		return
 	}
-	s.runClose(c)
+	s.runAnswered(c)
 }
 
 func (s *Sidebar) linked(e linkEvent) {

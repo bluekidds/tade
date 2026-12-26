@@ -613,6 +613,43 @@ func TestCloseSidebarX(t *testing.T) {
 	}
 }
 
+// The pane of the agent asked about holds another process by the time of the yes: that one is left alone.
+func TestSidebarCloseAnswerAfterRespawn(t *testing.T) {
+	e := newCloseEnv(t)
+	e.agent("busy", "BUSY")
+	for _, v := range e.vars {
+		switch k, val, _ := strings.Cut(v, "="); k {
+		case "TMUX_TMPDIR", "TADE_TMUX_DIR", "TADE_HOME", "TADE_SOCKET", "HOME", "PATH", "TADE_CLAUDE_SESSIONS", "TADE_CLAUDE_PROJECTS", "TADE_TRASH":
+			t.Setenv(k, val)
+		}
+	}
+	p, ok := findAgent("busy")
+	if !ok {
+		t.Fatal("busy")
+	}
+	s := &Sidebar{cfg: defaultConfig(), w: 40, h: 30, states: map[string]State{}, ctxs: map[string]Ctx{}, tr: newTracker(),
+		collapsed: map[string]bool{}, panes: []Pane{p}, curID: p.key(), linkCh: make(chan linkEvent, 1)}
+	s.build()
+	s.handle("x")
+	s.linked(<-s.linkCh)
+	if s.confirm == nil {
+		t.Fatalf("no question: %q", s.msg)
+	}
+	e.tmux("respawn-pane", "-k", "-t", p.ID, "exec sleep 300")
+	pid, err := strconv.Atoi(strings.TrimSpace(e.tmux("display-message", "-p", "-t", p.ID, "#{pane_pid}")))
+	if err != nil || pid == p.PID {
+		t.Fatalf("respawn: %d %v", pid, err)
+	}
+	s.handle("y")
+	s.linked(<-s.linkCh)
+	if _, there := findAgent("busy"); !there || syscall.Kill(pid, 0) != nil {
+		t.Fatalf("the new process was ended: %q", s.msg)
+	}
+	if !strings.Contains(s.msg, "changed since the question; nothing changed") {
+		t.Fatalf("message: %q", s.msg)
+	}
+}
+
 func TestCloseConnection(t *testing.T) {
 	e := newCloseEnv(t)
 	sock := "cld" + strconv.Itoa(os.Getpid())
