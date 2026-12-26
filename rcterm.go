@@ -809,7 +809,10 @@ func sessionHolder(host, sid string) (int, error) {
 	}
 	for _, e := range es {
 		if e.alive && e.sf.SessionID == sid {
-			return e.sf.Pid, nil
+			// one that has ended and is not collected yet holds nothing (see confirmAlive); unsure counts as alive
+			if alive, err := aliveOn(host, e.sf.Pid); err != nil || alive {
+				return e.sf.Pid, nil
+			}
 		}
 	}
 	return 0, nil

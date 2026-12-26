@@ -125,8 +125,9 @@ other=" "
 for f in "$sd"/*.json; do
   [ -f "$f" ] || continue; p=${f##*/}; p=${p%.json}; case "$p" in ''|*[!0-9]*) continue;; esac
   kill -0 "$p" 2>/dev/null || ps -p "$p" >/dev/null 2>&1 || continue
-  # a zombie (stat Z) has ended: kill -0 still succeeds for it, but it holds nothing
-  if grep -q "\"sessionId\" *: *\"$s\"" "$f"; then case "$(ps -o stat= -p "$p" 2>/dev/null)" in Z*) continue;; *) fail live;; esac; fi
+  # a zombie (stat Z) has ended: kill -0 still succeeds for it, but it holds nothing. No stat: it may have been
+  # collected since the line above, so look again
+  if grep -q "\"sessionId\" *: *\"$s\"" "$f"; then case "$(ps -o stat= -p "$p" 2>/dev/null)" in Z*) continue;; "") kill -0 "$p" 2>/dev/null || ps -p "$p" >/dev/null 2>&1 || continue; fail live;; *) fail live;; esac; fi
   other="$other$p "
 done
 all=$(ps -axww -o pid=,args= 2>/dev/null) || fail ps
@@ -747,6 +748,7 @@ func deleteRow(cfg Config, target, hostFlag string) (d *deletePlan, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("%v; nothing changed", err)
 		}
+		h.confirmAlive()
 		d.sid, d.host, d.title = h.SessionID, h.rawHost, h.Title
 		switch {
 		case h.Alive && h.InTade:

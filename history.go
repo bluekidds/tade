@@ -63,6 +63,13 @@ type histItem struct {
 	LiveRef   string `json:"live_ref"`
 	InTade    bool   `json:"in_tade,omitempty"`
 	rawHost   string
+	procs     []histProc // the processes whose session file names it, when Alive
+}
+
+type histProc struct {
+	pid    int
+	ref    string
+	inTade bool
 }
 
 // ---- transcript head parsing -------------------------------------------------------------------------
@@ -567,25 +574,39 @@ func parseRemoteTade(out string) histTade {
 // its claude process descends (≤3 levels) from a pane of a Tade agent; live_ref is then the Tade agent name. Anything
 // else (plain terminal, the user's own tmux, another tmux server) is host/shortSID for `tade protect`.
 func markAlive(items []histItem, es []sessEntry, host string, td histTade) {
-	live := map[string]sessFile{}
+	live := map[string][]sessFile{}
 	for _, e := range es {
 		if e.alive && sessIDRe().MatchString(e.sf.SessionID) {
-			live[e.sf.SessionID] = e.sf
+			live[e.sf.SessionID] = append(live[e.sf.SessionID], e.sf)
 		}
 	}
 	for i := range items {
-		sf, ok := live[items[i].SessionID]
-		if !ok {
-			continue
-		}
-		items[i].Alive = true
-		if name, ok := td.agent(sf.Pid); ok {
-			items[i].InTade = true
-			items[i].LiveRef = name
-		} else {
-			items[i].LiveRef = hostLabel(host) + "/" + shortSID(sf.SessionID)
+		for _, sf := range live[items[i].SessionID] {
+			p := histProc{pid: sf.Pid, ref: hostLabel(host) + "/" + shortSID(sf.SessionID)}
+			if name, ok := td.agent(sf.Pid); ok {
+				p.ref, p.inTade = name, true
+			}
+			items[i].procs = append(items[i].procs, p)
+			items[i].Alive, items[i].LiveRef, items[i].InTade = true, p.ref, p.inTade
 		}
 	}
+}
+
+// confirmAlive asks once more before a command refuses or redirects because the conversation is open: the session-file
+// readers use kill -0, which an ended process still answers until its parent collects it. Only an explicit "gone" for
+// every process changes it; when aliveOn can not tell, it is alive. Not for listing: it starts a process per pid.
+func (it *histItem) confirmAlive() {
+	if !it.Alive || len(it.procs) == 0 {
+		return
+	}
+	for i := len(it.procs) - 1; i >= 0; i-- {
+		p := it.procs[i]
+		if alive, err := aliveOn(it.rawHost, p.pid); err != nil || alive {
+			it.LiveRef, it.InTade = p.ref, p.inTade
+			return
+		}
+	}
+	it.Alive, it.LiveRef, it.InTade = false, "", false
 }
 
 // historyHostCap lists one host; capped reports that the fetch count was reached (older conversations may exist).
@@ -816,6 +837,7 @@ func runHistoryResumeOpts(cfg Config, id, hostFlag string, o histResumeOpts, w, 
 	if err != nil {
 		return 1, err
 	}
+	it.confirmAlive()
 	if it.Alive {
 		fmt.Fprintln(ew, "tade: "+resumeMessageAlive(it))
 		return histExitAlive, nil

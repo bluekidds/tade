@@ -890,7 +890,10 @@ func aliveOn(host string, pid int) (bool, error) {
 		err := syscall.Kill(pid, 0)
 		switch err {
 		case nil, syscall.EPERM:
-			return !isZombie(pid), nil
+			if isZombie(pid) {
+				return false, nil
+			}
+			return syscall.Kill(pid, 0) != syscall.ESRCH, nil // it may have been collected before ps looked
 		case syscall.ESRCH:
 			return false, nil
 		}
@@ -898,7 +901,9 @@ func aliveOn(host string, pid int) (bool, error) {
 	}
 	p := strconv.Itoa(pid)
 	out, err := protRunOn(host, "if kill -0 "+p+" 2>/dev/null || ps -p "+p+" >/dev/null 2>&1; then "+
-		`case "$(ps -o stat= -p `+p+` 2>/dev/null)" in Z*) echo gone;; *) echo alive;; esac; else echo gone; fi`)
+		`case "$(ps -o stat= -p `+p+` 2>/dev/null)" in Z*) echo gone;; `+
+		`"") if kill -0 `+p+` 2>/dev/null || ps -p `+p+` >/dev/null 2>&1; then echo alive; else echo gone; fi;; `+ // collected meanwhile?
+		`*) echo alive;; esac; else echo gone; fi`)
 	if err != nil {
 		return false, err
 	}
