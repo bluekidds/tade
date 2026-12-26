@@ -231,13 +231,13 @@ func footerHints(c hintCtx, w int) string {
 	case c.Remote:
 		items = append(items, hintItem{"↵ open", true})
 	case c.Loose:
-		items = append(items, hintItem{"↵ protect", true})
+		items = append(items, hintItem{"↵ continue", true})
 	case c.Group:
 		items = append(items, hintItem{"↵ fold", false}, hintItem{"z all", false})
 	case c.Agent && c.Ext:
 		items = append(items, hintItem{"↵ attach", false}, hintItem{"x close", false})
 	case c.Agent:
-		items = append(items, hintItem{"↵ open", false}, hintItem{"x kill", false})
+		items = append(items, hintItem{"↵ open", false}, hintItem{"x close", false})
 	default:
 		items = append(items, hintItem{"↵ select", false})
 	}

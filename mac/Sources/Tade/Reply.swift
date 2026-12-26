@@ -151,24 +151,35 @@ enum StatusFilter: String, CaseIterable, Identifiable {
         case .error: return a.state == "error"
         }
     }
-    /// The same filter for a "From Claude" row, by the state its icon shows (AC-RCTERM). Those have no error state.
-    func acceptsRemote(_ r: RemoteSession) -> Bool {
+    /// The same filter for a conversation from elsewhere, by the state its icon shows. Those have no error state.
+    func acceptsElsewhere(_ s: ElsewhereSession) -> Bool {
         switch self {
         case .all: return true
-        case .needs: return r.iconState == "waiting"
-        case .working: return r.iconState == "working"
-        case .idle: return r.iconState == "idle"
+        case .needs: return s.iconState == "waiting"
+        case .working: return s.iconState == "working"
+        case .idle: return s.iconState == "idle"
         case .error: return false
         }
     }
 }
 
 extension Agent {
+    /// A `claude remote-control` server: never working, never waiting (AC-LINKSTOP).
+    var isServer: Bool { server == true }
+    var iconState: String { isServer ? "link" : state }
+    var connectionWords: String {
+        guard let n = children else { return "Connection" }
+        if n == 0 { return "Connection · no conversations" }
+        return n == 1 ? "Connection · 1 conversation" : "Connection · \(n) conversations"
+    }
+    var connectionShort: String { children.map { "link \($0)" } ?? "link" }
+
     /// Nothing to do with it right now: not waiting for you and not working.
     var isIdle: Bool { !attn && state != "working" }
 
     /// The state as a word (colour and symbol are never the only signal).
     var stateWord: String {
+        if isServer { return connectionWords }
         switch state {
         case "waiting": return "Waiting"
         case "needs-input": return "Needs input"

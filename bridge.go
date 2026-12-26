@@ -81,8 +81,11 @@ func realOps(cfg Config) *ops {
 		}
 		tr.RefreshCtx(panes, now, false)
 		rows = make([]agentRow, 0, len(panes))
+		hid := loadHidden()
 		for i, a := range panes {
-			rows = append(rows, toRow(a, sts[i], tr.Ctx(a).roundedCost()))
+			if !hid.has(a) {
+				rows = append(rows, toRow(a, sts[i], tr.Ctx(a).roundedCost()))
+			}
 		}
 		snapAt = now
 		return rows

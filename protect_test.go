@@ -371,7 +371,7 @@ func TestWatchSnapshotHasLoose(t *testing.T) {
 }
 
 func TestFooterHintsLoose(t *testing.T) {
-	if h := footerHints(hintCtx{Loose: true}, 80); !strings.Contains(h, "↵ protect") || strings.Contains(h, "reply") {
+	if h := footerHints(hintCtx{Loose: true}, 80); !strings.Contains(h, "↵ continue") || strings.Contains(h, "reply") {
 		t.Errorf("hint: %q", h)
 	}
 }
@@ -380,20 +380,20 @@ func TestSidebarLooseSection(t *testing.T) {
 	s := &Sidebar{cfg: loadConfig(), w: 60, h: 30, states: map[string]State{}, ctxs: map[string]Ctx{}, collapsed: map[string]bool{}}
 	s.build()
 	for _, r := range s.rows {
-		if strings.Contains(r.text, "NOT PROTECTED") {
+		if strings.Contains(r.text, "ELSEWHERE") {
 			t.Fatal("section must be hidden when N = 0")
 		}
 	}
-	s.loose = []looseRow{{Ref: "local/aaaaaaaa", Name: "proj", Host: "local", Risk: "window", Alive: true}}
+	s.loose = []looseRow{{Ref: "local/aaaaaaaa", Name: "proj", Host: "local", Risk: "window", Alive: true, Project: new(bool)}}
 	s.build()
 	hdr, rows := -1, 0
 	for i, r := range s.rows {
-		if strings.Contains(r.text, "NOT PROTECTED (1)") {
+		if strings.Contains(r.text, "ELSEWHERE (1)") {
 			hdr = i
 		}
-		if r.kind == rLoose {
+		if r.kind == rElse {
 			rows++
-			if !strings.Contains(r.text, "window close kills it") || !strings.Contains(r.text, "local") {
+			if !strings.Contains(r.text, "claude · Terminal window · local") || r.item.Risk != "window" {
 				t.Errorf("row text: %q", r.text)
 			}
 		}
@@ -401,10 +401,10 @@ func TestSidebarLooseSection(t *testing.T) {
 	if hdr < 0 || rows != 1 {
 		t.Fatalf("hdr=%d rows=%d", hdr, rows)
 	}
-	s.collapsed["loose"] = true
+	s.collapsed["elsewhere"] = true
 	s.build()
 	for _, r := range s.rows {
-		if r.kind == rLoose {
+		if r.kind == rElse {
 			t.Fatal("collapsed section still shows rows")
 		}
 	}
@@ -754,5 +754,156 @@ func TestIsClaudeNativeInstall(t *testing.T) {
 		if got := isClaudeCmdline(cmd); got != want {
 			t.Errorf("%q: %v", cmd, got)
 		}
+	}
+}
+
+// A process that has ended but was not collected by its parent (a zombie) counts as gone, though kill -0 succeeds.
+// A process collected between `kill -0` and `ps` leaves ps without a state: it is gone, not alive.
+func TestCollectedMeanwhileCountsAsGone(t *testing.T) {
+	realPS, err := exec.LookPath("ps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for k, v := range map[string]string{"TADE_CLAUDE_PROJECTS": "projects", "TADE_CLAUDE_SESSIONS": "sessions", "TADE_TRASH": "Trash", "TADE_HOME": "home"} {
+		t.Setenv(k, filepath.Join(dir, v))
+	}
+	_ = os.MkdirAll(filepath.Join(dir, "projects", "-enc"), 0o700)
+	_ = os.MkdirAll(filepath.Join(dir, "sessions"), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	fakeRun(t, func(_, script string) (string, error) {
+		out, err := exec.Command("sh", "-c", script).Output()
+		return string(out), err
+	})
+	// ending: a process that the fake ps ends, and waits for its collection, when asked for its state
+	ending := func() int {
+		c := exec.Command("sleep", "60")
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { _ = c.Wait(); close(done) }()
+		t.Cleanup(func() { _ = c.Process.Kill(); <-done })
+		p := strconv.Itoa(c.Process.Pid)
+		fake := "#!/bin/sh\nif [ \"$*\" = '-o stat= -p " + p + "' ]; then kill -9 " + p + "; while kill -0 " + p +
+			" 2>/dev/null; do sleep 0.01; done; exit 1; fi\nexec " + realPS + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return c.Process.Pid
+	}
+	for _, host := range []string{"", "mini"} {
+		if alive, err := aliveOn(host, ending()); err != nil || alive {
+			t.Errorf("aliveOn(%q): %v %v", host, alive, err)
+		}
+	}
+	// Delete: the session file names it
+	if err := os.WriteFile(filepath.Join(dir, "projects", "-enc", sidA+".jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSessFile(t, filepath.Join(dir, "sessions"), sfx(ending(), sidA, "", "interactive", "cli", time.Now()))
+	if _, _, _, err := runConv("", sidA, "move", ""); err != nil {
+		t.Errorf("move: %v", err)
+	}
+}
+
+func TestZombieCountsAsGone(t *testing.T) {
+	c := exec.Command("true")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Wait() }) // until then it stays a zombie
+	pid := c.Process.Pid
+	eventually(t, "zombie", func() bool {
+		out, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+		return strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+	})
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("kill -0: %v", err)
+	}
+	// the remote lines run in a local sh
+	fakeRun(t, func(_, script string) (string, error) {
+		out, err := exec.Command("sh", "-c", script).Output()
+		return string(out), err
+	})
+	oldW, oldP := protWait, protPoll
+	protWait, protPoll = 500*time.Millisecond, 20*time.Millisecond
+	defer func() { protWait, protPoll = oldW, oldP }()
+	for _, host := range []string{"", "mini"} {
+		if alive, err := aliveOn(host, pid); err != nil || alive {
+			t.Errorf("aliveOn(%q): %v %v", host, alive, err)
+		}
+		if err := waitGone(host, pid); err != nil {
+			t.Errorf("waitGone(%q): %v", host, err)
+		}
+		if pi, err := procInfoOn(host, pid); err != nil || !pi.gone {
+			t.Errorf("procInfoOn(%q): %+v %v", host, pi, err)
+		}
+		if alive, err := aliveOn(host, os.Getpid()); err != nil || !alive {
+			t.Errorf("aliveOn(%q) of a running process: %v %v", host, alive, err)
+		}
+	}
+
+	// Delete moves the files of a conversation whose session file names the zombie
+	dir := t.TempDir()
+	for k, v := range map[string]string{"TADE_CLAUDE_PROJECTS": "projects", "TADE_CLAUDE_SESSIONS": "sessions", "TADE_TRASH": "Trash", "TADE_HOME": "home"} {
+		t.Setenv(k, filepath.Join(dir, v))
+	}
+	transcript := filepath.Join(dir, "projects", "-enc", sidA+".jsonl")
+	_ = os.MkdirAll(filepath.Dir(transcript), 0o700)
+	_ = os.MkdirAll(filepath.Join(dir, "sessions"), 0o700)
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSessFile(t, filepath.Join(dir, "sessions"), sfx(pid, sidA, "", "interactive", "cli", time.Now()))
+	if _, _, _, err := runConv("", sidA, "move", ""); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	if _, err := os.Stat(transcript); !os.IsNotExist(err) {
+		t.Errorf("transcript still there: %v", err)
+	}
+
+	// its session file still there: resume and delete by session id do not call the conversation open
+	for _, k := range []string{"TMUX_TMPDIR", "TADE_TMUX_DIR"} {
+		t.Setenv(k, dir)
+	}
+	t.Setenv("TADE_SOCKET", "zombie"+strconv.Itoa(os.Getpid()))
+	oldH, oldT := histRunOn, histLocalTade
+	defer func() { histRunOn, histLocalTade = oldH, oldT }()
+	histRunOn = protRunOn // the remote line, in a local sh
+	histLocalTade = func() histTade { return histTade{} }
+	if err := os.WriteFile(transcript, []byte(`{"type":"user","cwd":"/tmp","message":{"content":"hi"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const sidB = "bbbbbbbb-1111-4222-8333-444455556666"
+	running := filepath.Join(dir, "projects", "-enc", sidB+".jsonl")
+	if err := os.WriteFile(running, []byte(`{"type":"user","cwd":"/tmp","message":{"content":"hi"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSessFile(t, filepath.Join(dir, "sessions"), sfx(os.Getpid(), sidB, "", "interactive", "cli", time.Now()))
+	// a relative --cwd ends the resume right after the "is it open" checks, so nothing is started
+	o := histResumeOpts{Force: true, Cwd: "relative"}
+	for _, host := range []string{"local", "mini"} {
+		var out, errw strings.Builder
+		code, err := runHistoryResumeOpts(Config{}, sidA, host, o, &out, &errw)
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "which folder") {
+			t.Errorf("resume(%s) of an ended one: %d %v %q", host, code, err, errw.String())
+		}
+		if d, err := deleteRow(Config{}, sidA, host); err != nil || d.row != nil {
+			t.Errorf("delete(%s) of an ended one: %+v %v", host, d, err)
+		}
+		if code, err := runHistoryResumeOpts(Config{}, sidB, host, o, &out, &errw); code != histExitAlive || err != nil {
+			t.Errorf("resume(%s) of a running one: %d %v", host, code, err)
+		}
+	}
+	// takeover's "Claude started it again" check
+	if got, err := sessionHolder("", sidA); err != nil || got != 0 {
+		t.Errorf("sessionHolder of an ended one: %d %v", got, err)
+	}
+	// when the host can not be asked, it stays open
+	it := histItem{Alive: true, rawHost: "mini", procs: []histProc{{pid: pid, ref: "mini/x"}}}
+	fakeRun(t, func(string, string) (string, error) { return "", io.ErrUnexpectedEOF })
+	if it.confirmAlive(); !it.Alive {
+		t.Error("an unreachable host counted as gone")
 	}
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -115,7 +116,7 @@ func syncSessionIDs() {
 		}
 		setPaneOpt(id, "sid", sf.SessionID)
 		if marks[id].phone {
-			recordPhone(sf.SessionID, name)
+			recordPhone(sf.SessionID, phoneName(sf.SessionID, phoneName(marks[id].sid, name)))
 		}
 	}
 }
@@ -236,25 +237,16 @@ func restoreOne(cfg Config, a savedAgent) error {
 		project = gitRoot(dir)
 	}
 	argv := cfg.InteractiveArgv(a.Agent, a.Model, peerProtocol(a.Name), false)
-	sid := ""
-	if a.Agent == "claude" {
-		if a.Phone {
-			argv = phoneArgv(argv, len(cfg.Agents[a.Agent].Cmd), a.Name)
-		}
-		// a configured command that already picks a conversation is left as it was
-		if _, free := withSessionID(argv); free != "" && sessIDRe().MatchString(a.SessionID) {
-			sid = a.SessionID
-			has, err := hasTranscriptOn("", sid)
-			if err != nil {
-				return err
-			}
-			if has {
-				argv = append(argv, "--resume", sid)
-			} else { // nothing was said yet: nothing to resume, and --continue could pick another one
-				argv = append(argv, "--session-id", sid)
-			}
-		} else {
-			argv = append(argv, "--continue")
+	sid, fresh := "", false
+	if p, ok := findProvider(a.Agent); ok {
+		run, id, err := p.resume(cfg, a, argv)
+		switch {
+		case errors.Is(err, errNoResume):
+			fresh = true
+		case err != nil:
+			return err
+		default:
+			argv, sid = run, id
 		}
 	}
 	id, err := spawn(SpawnOpts{Name: a.Name, Kind: a.Agent, Role: a.Role, Model: a.Model, Dir: dir, Project: project,
@@ -263,10 +255,13 @@ func restoreOne(cfg Config, a savedAgent) error {
 		return err
 	}
 	if a.Phone {
-		recordPhone(sid, a.Name)
+		recordPhone(sid, phoneName(a.SessionID, a.Name))
 	}
 	if a.Pin {
 		setPaneOpt(id, "pin", "1")
+	}
+	if fresh {
+		fmt.Fprintf(os.Stderr, "%s: tade can not resume %s yet, started a new conversation\n", a.Name, a.Agent)
 	}
 	return nil
 }
@@ -317,7 +312,13 @@ func cmdWall(cfg Config, f flags) int {
 	default:
 		ps, _ = discover(normalizeHost(h), false)
 	}
-	if len(ps) == 0 {
+	hid, shown := loadHidden(), ps[:0:0]
+	for _, p := range ps {
+		if !hid.has(p) {
+			shown = append(shown, p)
+		}
+	}
+	if ps = shown; len(ps) == 0 {
 		return die(fmt.Errorf("no agents to show"))
 	}
 	_, _ = tmux("kill-session", "-t", wallSession)
@@ -347,7 +348,7 @@ func cmdWall(cfg Config, f flags) int {
 	fmt.Printf("wall: %d panes in %s\n", len(ps), target)
 	if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 		if insideTade() {
-			_, _ = tmux("switch-client", "-t", target)
+			switchUserClient(target)
 		} else if tm, err := exec.LookPath("tmux"); err == nil {
 			_ = syscall.Exec(tm, []string{"tmux", "-u", "-L", socket(), "attach", "-t", target}, cleanTmuxEnv())
 		}

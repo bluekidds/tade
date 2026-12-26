@@ -206,28 +206,35 @@ func listPanes() ([]Pane, error) {
 	}
 	var ps []Pane
 	for _, line := range strings.Split(out, "\n") {
-		f := strings.Split(line, sep)
-		if len(f) < 17 {
-			continue
+		if p, ok := parsePaneLine(line); ok {
+			ps = append(ps, p)
 		}
-		if strings.HasPrefix(f[13], termSessPrefix) { // grouped viewer of `tade term`: same panes, not agents
-			continue
-		}
-		p := Pane{ID: f[0], Name: f[1], Project: f[2], Kind: f[3], Role: f[4], Model: f[5], Pinned: f[6] == "1",
-			Dead: f[7] == "1", Window: f[10], Dir: f[11], Mode: f[12], Session: f[13], Tree: f[14], Link: f[15]}
-		if n, err := strconv.Atoi(f[8]); err == nil {
-			p.Exit = n
-		} else if p.Dead { // killed by a signal: tmux reports no exit status
-			sig, _ := strconv.Atoi(f[16])
-			p.Exit = 128 + sig
-		}
-		p.PID, _ = strconv.Atoi(f[9])
-		if len(f) > 17 {
-			p.Title = cleanTitle(f[17])
-		}
-		ps = append(ps, p)
 	}
 	return ps, nil
+}
+
+// parsePaneLine reads one paneFmt line.
+func parsePaneLine(line string) (Pane, bool) {
+	f := strings.Split(line, sep)
+	if len(f) < 17 {
+		return Pane{}, false
+	}
+	if strings.HasPrefix(f[13], termSessPrefix) { // grouped viewer of `tade term`: same panes, not agents
+		return Pane{}, false
+	}
+	p := Pane{ID: f[0], Name: f[1], Project: f[2], Kind: f[3], Role: f[4], Model: f[5], Pinned: f[6] == "1",
+		Dead: f[7] == "1", Window: f[10], Dir: f[11], Mode: f[12], Session: f[13], Tree: f[14], Link: f[15]}
+	if n, err := strconv.Atoi(f[8]); err == nil {
+		p.Exit = n
+	} else if p.Dead { // killed by a signal: tmux reports no exit status
+		sig, _ := strconv.Atoi(f[16])
+		p.Exit = 128 + sig
+	}
+	p.PID, _ = strconv.Atoi(f[9])
+	if len(f) > 17 {
+		p.Title = cleanTitle(f[17])
+	}
+	return p, true
 }
 
 // agents filters helper panes out.

@@ -75,7 +75,7 @@ func (w *alertWatcher) poll(cfg Config, now time.Time) []alertEvent {
 			c.n++
 			if c.n >= 2 || !w.seen {
 				cur[k] = st
-				if isAlertState(st) {
+				if isAlertState(st) && !w.muted(p, st, now) {
 					evs = append(evs, alertEvent{Name: p.Name, Host: hostLabel(p.Host), State: st})
 				}
 			} else {
@@ -85,6 +85,19 @@ func (w *alertWatcher) poll(cfg Config, now time.Time) []alertEvent {
 	}
 	w.prev, w.cand, w.seen = cur, cands, true
 	return evs
+}
+
+// muted: hidden agents never alert, and a connection never needs you (AC-LINKSTOP). The host is only read
+// for the second test when an alert is about to fire.
+func (w *alertWatcher) muted(p Pane, st State, now time.Time) bool {
+	if loadHidden().has(p) {
+		return true
+	}
+	if st != Waiting || p.Kind != "claude" {
+		return false
+	}
+	w.tr.RefreshCtx([]Pane{p}, now, true)
+	return isServer(p, w.tr.Ctx(p))
 }
 
 func parseInterval(v string, def time.Duration) (time.Duration, error) {

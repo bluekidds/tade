@@ -64,6 +64,8 @@ final class HistoryModel: ObservableObject {
     @Published var loading = false
     @Published var error = ""
     @Published var busyID: String?
+    /// What the last delete did (the toast is behind this sheet).
+    @Published var note = ""
     private var token = 0
     private var debounce: DispatchWorkItem?
 
@@ -147,6 +149,23 @@ final class HistoryModel: ObservableObject {
         }
     }
 
+    /// "Delete conversation…": the engine asks, and closes it first when it runs.
+    func delete(_ s: PastSession, engine: Engine) {
+        if busyID != nil { return }
+        busyID = s.id
+        note = ""
+        let row: String = s.inTade ? s.liveRef : (engine.elsewhere.first { $0.sessionID == s.sessionID }?.id ?? "")
+        engine.delete(CloseTarget(ref: s.sessionID, key: row, host: s.hostArg ?? "")) { (ok: Bool, words: String) in
+            self.busyID = nil
+            if ok {
+                self.note = words
+                self.load()
+            } else if !words.isEmpty {
+                Self.alert("Could not delete", words)
+            }
+        }
+    }
+
     static func alert(_ title: String, _ text: String) {
         let a = NSAlert()
         a.messageText = title
@@ -160,6 +179,11 @@ struct HistoryRow: View {
     let s: PastSession
     let busy: Bool
     let action: () -> Void
+    let delete: () -> Void
+
+    private var deleteItem: some View {
+        Button("Delete conversation…", role: .destructive, action: delete).disabled(busy)
+    }
 
     private var verb: String { s.alive ? "Open" : "Resume" }
 
@@ -187,8 +211,16 @@ struct HistoryRow: View {
                 .controlSize(.small)
                 .disabled(busy)
                 .accessibilityLabel("\(verb) \(s.title)")
+            Menu { deleteItem } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Actions")
+                .accessibilityLabel("Actions for \(s.displayTitle)")
         }
         .padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .contextMenu { deleteItem }
         .accessibilityElement(children: .contain)
     }
 }
@@ -226,7 +258,7 @@ struct HistorySheet: View {
 
     private var list: some View {
         List(model.items) { s in
-            HistoryRow(s: s, busy: model.busyID == s.id) { act(s) }
+            HistoryRow(s: s, busy: model.busyID == s.id, action: { act(s) }, delete: { model.delete(s, engine: engine) })
         }
         .listStyle(.inset)
     }
@@ -247,11 +279,20 @@ struct HistorySheet: View {
                     .textFieldStyle(.roundedBorder)
                 if model.loading && !model.items.isEmpty { ProgressView().controlSize(.small) }
             }
+            if !model.note.isEmpty {
+                Text(model.note).font(.caption).foregroundStyle(Theme.muted).textSelection(.enabled)
+            }
             content
         }
         .padding(20)
         .frame(width: 640, height: 480)
-        .onAppear { model.load() }
+        .onAppear {
+            if !engine.historyQuery.isEmpty {
+                model.query = engine.historyQuery
+                engine.historyQuery = ""
+            }
+            model.load()
+        }
         .onChange(of: model.query) { _ in model.queryChanged() }
     }
 }

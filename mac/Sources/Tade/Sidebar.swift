@@ -36,6 +36,11 @@ func kindSymbol(_ kind: String) -> String {
 
 // MARK: - Grouping (host → project), computed from the watch fields; `group`/`attention` win when the engine sends them
 
+/// "1 needs you", "2 need you", "0 need you".
+func needYou(_ n: Int) -> String {
+    n == 1 ? "1 needs you" : "\(n) need you"
+}
+
 /// Counts for one set of agents; drives "mini · 12 · 3 waiting".
 struct Tally {
     var count = 0
@@ -92,7 +97,7 @@ struct AgentTree {
 
     static func matches(_ a: Agent, _ q: String) -> Bool {
         if q.isEmpty { return true }
-        let hay = [a.name, a.agent, a.model, a.role, a.projectLabel, a.hostLabel, a.titleText ?? ""].joined(separator: " ").lowercased()
+        let hay = [a.name, a.agent, a.model, a.role, a.projectLabel, a.hostLabel, a.titleText ?? "", a.folder].joined(separator: " ").lowercased()
         return hay.contains(q)
     }
 
@@ -179,16 +184,20 @@ extension Engine {
 enum SidebarRow: Identifiable {
     case header(id: String, title: String, tally: Tally, level: Int, collapsible: Bool, key: String)
     case agent(Agent, section: String, level: Int)
-    case loose(LooseSession)
-    case remote(RemoteSession)
+    case connection(Agent)
+    case elsewhere(ElsewhereSession)
+    case hiddenAgent(Agent)
+    case hiddenElsewhere(ElsewhereSession)
     case empty
 
     var id: String {
         switch self {
         case .header(let id, _, _, _, _, _): return id
         case .agent(let a, let section, _): return "a:" + section + ":" + a.name
-        case .loose(let l): return "l:" + l.ref
-        case .remote(let r): return "r:" + r.id
+        case .connection(let a): return "n:" + a.name
+        case .elsewhere(let s): return "e:" + s.id
+        case .hiddenAgent(let a): return "x:" + a.name
+        case .hiddenElsewhere(let s): return "xe:" + s.id
         case .empty: return "empty"
         }
     }
@@ -207,43 +216,24 @@ enum SidebarRow: Identifiable {
         if searching { return true }
         if collapsed.contains("o:" + id) { return true }
         if collapsed.contains("c:" + id) { return false }
-        if id == "hdr:desktop" { return false }
+        if id == "hdr:projects" || id == "hdr:links" || id == "hdr:hidden" { return false }
         return !(defaultCollapsed && id.hasPrefix("hdr:p:"))
     }
 
+    /// Order: Needs you, Pinned, Agents, Elsewhere, Claude projects, Connections, Hidden. Empty groups are left out.
+    /// `elsewhere`, `connections` and the hidden lists come in already filtered by search and status.
     static func build(tree: AgentTree, searching: Bool, collapsed: Set<String>, noAgents: Bool, defaultCollapsed: Bool = false,
-                       loose: [LooseSession] = [], remote: [RemoteSession] = [], filter: StatusFilter = .all) -> [SidebarRow] {
+                       elsewhere: [ElsewhereSession] = [], connections: [Agent] = [], filter: StatusFilter = .all,
+                       hidden: [Agent] = [], hiddenElsewhere: [ElsewhereSession] = []) -> [SidebarRow] {
         var rows: [SidebarRow] = []
-        let listed: [RemoteSession] = remote.filter { (r: RemoteSession) -> Bool in filter.acceptsRemote(r) }
-        // A search or filter that only matches sessions started from Claude is not "no match".
-        let onlyRemoteMatches: Bool = (searching || filter != .all) && !listed.isEmpty
-        if (noAgents || tree.isEmpty) && !onlyRemoteMatches { rows.append(.empty) }
+        let others: Bool = !elsewhere.isEmpty || !connections.isEmpty
+        if (noAgents && !searching && filter == .all) || (tree.isEmpty && !others) { rows.append(.empty) }
 
         func open(_ id: String) -> Bool { isOpen(id, collapsed: collapsed, searching: searching, defaultCollapsed: defaultCollapsed) }
 
         if !tree.attention.isEmpty {
             rows.append(.header(id: "hdr:needs", title: "Needs you", tally: Tally(tree.attention), level: 0, collapsible: true, key: ""))
             if open("hdr:needs") { for a in tree.attention { rows.append(.agent(a, section: "needs", level: 0)) } }
-        }
-        // A desktop-app session listed under "From Claude" is not shown a second time (AC-RC).
-        let remoteRefs: Set<String> = Set(remote.map { (r: RemoteSession) -> String in r.ref })
-        let shown: [LooseSession] = loose.filter { (l: LooseSession) -> Bool in
-            !(l.entrypoint == "claude-desktop" && remoteRefs.contains(l.ref))
-        }
-        let unprotected = shown.filter { $0.risk != "desktop" }
-        let desktop = shown.filter { $0.risk == "desktop" }
-        if !unprotected.isEmpty {
-            rows.append(.header(id: "hdr:loose", title: "Not protected (\(unprotected.count))", tally: Tally([]), level: 0, collapsible: true, key: ""))
-            if open("hdr:loose") { for l in unprotected { rows.append(.loose(l)) } }
-        }
-        if !desktop.isEmpty {
-            // Collapsed unless the user opened it ("o:" entry); searching never shows loose rows.
-            rows.append(.header(id: "hdr:desktop", title: "In Claude desktop (\(desktop.count))", tally: Tally([]), level: 0, collapsible: true, key: ""))
-            if collapsed.contains("o:hdr:desktop") { for l in desktop { rows.append(.loose(l)) } }
-        }
-        if !listed.isEmpty {
-            rows.append(.header(id: "hdr:claude", title: "From Claude (\(listed.count))", tally: Tally([]), level: 0, collapsible: true, key: ""))
-            if open("hdr:claude") { for r in listed { rows.append(.remote(r)) } }
         }
         if !tree.pinned.isEmpty {
             rows.append(.header(id: "hdr:pinned", title: "Pinned", tally: Tally(tree.pinned), level: 0, collapsible: false, key: ""))
@@ -273,16 +263,44 @@ enum SidebarRow: Identifiable {
                 }
             }
         }
+
+        /// A group of conversations from elsewhere; its header says when one of them waits.
+        func group(_ id: String, _ title: String, _ list: [ElsewhereSession]) {
+            if list.isEmpty { return }
+            var tally = Tally([])
+            tally.needs = list.filter { $0.waiting }.count
+            rows.append(.header(id: id, title: "\(title) (\(list.count))", tally: tally, level: 0, collapsible: true, key: ""))
+            if open(id) { for s in list { rows.append(.elsewhere(s)) } }
+        }
+        group("hdr:elsewhere", "Elsewhere", elsewhere.filter { !$0.inProjects })
+        group("hdr:projects", "Claude projects · view only", elsewhere.filter { $0.inProjects })
+
+        if !connections.isEmpty {
+            rows.append(.header(id: "hdr:links", title: "Connections (\(connections.count))", tally: Tally([]), level: 0, collapsible: true, key: ""))
+            if open("hdr:links") { for a in connections { rows.append(.connection(a)) } }
+        }
+        let hiddenCount: Int = hidden.count + hiddenElsewhere.count
+        if hiddenCount > 0 {
+            rows.append(.header(id: "hdr:hidden", title: "Hidden (\(hiddenCount))", tally: Tally([]), level: 0, collapsible: true, key: ""))
+            if open("hdr:hidden") {
+                for a in hidden { rows.append(.hiddenAgent(a)) }
+                for s in hiddenElsewhere { rows.append(.hiddenElsewhere(s)) }
+            }
+        }
         return rows
     }
 }
 
 // MARK: - Sidebar
 
+@MainActor
 struct SidebarView: View {
     @EnvironmentObject var engine: Engine
     @State private var query = ""
     @AppStorage("groupState") private var collapsedRaw = ""
+    /// The row last chosen. An agent can be listed twice ("Needs you" and its group), and the selection stays on the
+    /// copy that was chosen, so the arrow keys can pass it.
+    @State private var chosen: String?
 
     private var collapsed: Set<String> { Set(collapsedRaw.split(separator: "\n").map(String.init)) }
 
@@ -294,60 +312,151 @@ struct SidebarView: View {
         collapsedRaw = c.sorted().joined(separator: "\n")
     }
 
+    /// Search and the status filter work on every group. A project filter is about agents only, so it leaves the
+    /// other groups out. Connections are never waiting, working or idle: they show only without a status filter.
+    private func makeRows(tree: AgentTree, searching: Bool, defaultCollapsed: Bool) -> [SidebarRow] {
+        let q: String = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let filter: StatusFilter = engine.statusFilter
+        let everything: Bool = engine.projectFilter == nil
+        let found: [ElsewhereSession] = engine.elsewhere.filter { (s: ElsewhereSession) -> Bool in
+            everything && s.matches(query) && filter.acceptsElsewhere(s)
+        }
+        let links: [Agent] = engine.agents.filter { (a: Agent) -> Bool in
+            everything && a.isServer && filter == .all && AgentTree.matches(a, q)
+        }
+        let hidden: [Agent] = engine.hiddenAgents.filter { (a: Agent) -> Bool in
+            everything && AgentTree.matches(a, q) && (filter == .all || filter.accepts(a))
+        }
+        return SidebarRow.build(tree: tree, searching: searching, collapsed: collapsed,
+                                noAgents: !engine.agents.contains { !$0.isServer }, defaultCollapsed: defaultCollapsed,
+                                elsewhere: found.filter { !$0.hidden }, connections: links, filter: filter,
+                                hidden: hidden, hiddenElsewhere: found.filter { $0.hidden })
+    }
+
+    private func list(rows: [SidebarRow], selection: Binding<String?>, searching: Bool, defaultCollapsed: Bool) -> some View {
+        ScrollViewReader { (proxy: ScrollViewProxy) in
+            List(selection: selection) {
+                Section {
+                    ActionRow(icon: "plus", title: "New agent", shortcut: "⌘N") { engine.showNew = true }
+                    ActionRow(icon: "clock", title: "Past conversations", shortcut: "⇧⌘H") { engine.showHistory = true }
+                    ActionRow(icon: "bolt", title: "Headless job (-p)", shortcut: "⇧⌘J") { engine.showHeadless = true }
+                    ActionRow(icon: "server.rack", title: "Connect a Mac (ssh)…", shortcut: "⇧⌘L") { engine.showLink = true }
+                }
+                Section {
+                    ForEach(rows) { row in
+                        SidebarRowView(row: row, query: query, collapsed: collapsed, searching: searching,
+                                       defaultCollapsed: defaultCollapsed,
+                                       toggle: { open in toggle(row.id, wasOpen: open) }, clear: { query = "" })
+                            .tag(row.id)
+                    }
+                }
+            }
+            .onChange(of: engine.revealRequest?.token ?? 0) { _ in showRevealed(proxy) }
+            .onAppear { showRevealed(proxy) }
+        }
+    }
+
+    /// Open the groups of the row the program chose, drop what hides it, and scroll to it.
+    private func showRevealed(_ proxy: ScrollViewProxy) {
+        guard let request = engine.revealRequest, request.token != engine.revealHandled else { return }
+        engine.revealHandled = request.token
+        var target: String?
+        if let name = request.agent { target = uncover(agent: name) }
+        if let id = request.elsewhere { target = uncover(elsewhere: id) }
+        guard let row = target else { return }
+        chosen = row
+        // The list needs a moment to build the rows of a group that just opened.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            proxy.scrollTo(row, anchor: .center)
+        }
+    }
+
+    private func uncover(agent name: String) -> String? {
+        guard let a = engine.agents.first(where: { (x: Agent) -> Bool in x.name == name }) else { return nil }
+        if !AgentTree.matches(a, query.trimmingCharacters(in: .whitespaces).lowercased()) { query = "" }
+        if a.isServer {
+            if engine.statusFilter != .all { engine.statusFilter = .all }
+            if engine.projectFilter != nil { engine.projectFilter = nil }
+            openGroups(["hdr:links"])
+            return "n:" + name
+        }
+        if !engine.statusFilter.accepts(a) { engine.statusFilter = .all }
+        if engine.hideIdle && a.isIdle { engine.hideIdle = false }
+        if let project = engine.projectFilter, project != a.hostLabel + "/" + a.projectLabel { engine.projectFilter = nil }
+        openGroups(["hdr:h:" + a.hostLabel, "hdr:p:" + a.hostLabel + "/" + a.projectLabel])
+        return "a:g:" + name
+    }
+
+    private func uncover(elsewhere id: String) -> String? {
+        guard let s = engine.elsewhere.first(where: { (x: ElsewhereSession) -> Bool in x.id == id }) else { return nil }
+        if !s.matches(query) { query = "" }
+        if !engine.statusFilter.acceptsElsewhere(s) { engine.statusFilter = .all }
+        if engine.projectFilter != nil { engine.projectFilter = nil }
+        if s.hidden {
+            openGroups(["hdr:hidden"])
+            return "xe:" + s.id
+        }
+        openGroups([s.inProjects ? "hdr:projects" : "hdr:elsewhere"])
+        return "e:" + s.id
+    }
+
+    /// Only a closed group gets an explicit choice.
+    private func openGroups(_ ids: [String]) {
+        let projects: Int = engine.tree(query: "").hosts.reduce(0) { $0 + $1.projects.count }
+        var c = collapsed
+        for id in ids where !SidebarRow.isOpen(id, collapsed: c, searching: false, defaultCollapsed: projects > 8) {
+            c.remove("c:" + id)
+            c.insert("o:" + id)
+        }
+        if c != collapsed { collapsedRaw = c.sorted().joined(separator: "\n") }
+    }
+
     var body: some View {
         let tree = engine.tree(query: query)
         let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
         let groupCount = tree.hosts.reduce(0) { $0 + $1.projects.count }
         let defaultCollapsed = groupCount > 8
-        let rows = SidebarRow.build(tree: tree, searching: searching, collapsed: collapsed, noAgents: engine.agents.isEmpty,
-                                    defaultCollapsed: defaultCollapsed,
-                                    loose: searching ? [] : engine.loose,
-                                    remote: engine.remote.filter { $0.matches(query) },
-                                    filter: engine.statusFilter)
+        let rows = makeRows(tree: tree, searching: searching, defaultCollapsed: defaultCollapsed)
         let selection = Binding<String?>(
             get: {
-                if let remoteSel = engine.selectedRemote {
+                if let open = engine.selectedElsewhere {
                     for r in rows {
-                        if case .remote(let s) = r, s.bridgeID == remoteSel.bridgeID { return r.id }
+                        if case .elsewhere(let s) = r, s.id == open.id { return r.id }
                     }
                     return nil
                 }
                 guard let sel = engine.selection else { return nil }
+                for r in rows where r.id == chosen {
+                    if case .agent(let a, _, _) = r, a.name == sel { return r.id }
+                }
                 for r in rows {
                     if case .agent(let a, _, _) = r, a.name == sel { return r.id }
+                    if case .connection(let a) = r, a.name == sel { return r.id }
                 }
                 return nil
             },
             set: { id in
                 guard let id = id else { return }
+                chosen = id
                 if let name = SidebarRow.agentName(fromID: id) {
                     engine.selection = name
-                } else if let s = engine.remote.first(where: { "r:" + $0.id == id }) {
-                    engine.selectedRemote = s
+                } else if id.hasPrefix("n:") {
+                    engine.selection = String(id.dropFirst(2))
+                } else if let s = engine.elsewhere.first(where: { "e:" + $0.id == id }) {
+                    // A click gives the field the keyboard; the arrow keys leave it in the list.
+                    engine.openElsewhere(s, focus: !LiveTerminalView.selectedByKey)
                 }
                 // Header rows are Buttons (below); selecting one in the List does nothing.
             })
-        List(selection: selection) {
-            Section {
-                ActionRow(icon: "plus", title: "New agent", shortcut: "⌘N") { engine.showNew = true }
-                ActionRow(icon: "clock", title: "Past conversations", shortcut: "⇧⌘H") { engine.showHistory = true }
-                ActionRow(icon: "bolt", title: "Headless job (-p)", shortcut: "⇧⌘J") { engine.showHeadless = true }
-                ActionRow(icon: "server.rack", title: "Connect a Mac (ssh)…", shortcut: "⇧⌘L") { engine.showLink = true }
-            }
-            Section {
-                ForEach(rows) { row in
-                    SidebarRowView(row: row, query: query, collapsed: collapsed, searching: searching,
-                                   defaultCollapsed: defaultCollapsed,
-                                   toggle: { open in toggle(row.id, wasOpen: open) }, clear: { query = "" })
-                        .tag(row.id)
-                }
-            }
-        }
+        list(rows: rows, selection: selection, searching: searching, defaultCollapsed: defaultCollapsed)
         .listStyle(.sidebar)
-        .searchable(text: $query, placement: .sidebar, prompt: "Search name, project, kind, host")
         .safeAreaInset(edge: .top, spacing: 0) {
-            if !engine.agents.isEmpty || !engine.remote.isEmpty {
+            if !engine.agents.isEmpty || !engine.listedElsewhere.isEmpty {
                 VStack(spacing: 0) {
+                    SidebarSearchField(text: $query, findToken: engine.findToken)
+                        .padding(.horizontal, Space.sm)
+                        .padding(.top, Space.xs)
                     StatusChips()
                     if let pf = engine.projectFilter { ProjectFilterChip(key: pf) }
                 }
@@ -391,6 +500,47 @@ struct SidebarView: View {
     }
 }
 
+/// The sidebar's own search field: `.searchable(placement: .sidebar)` puts no field into the window here
+/// (seen on macOS 15). Esc clears it.
+private struct SidebarSearchField: NSViewRepresentable {
+    @Binding var text: String
+    /// Changes when "Find in Sidebar" (⌘F) asks for the keyboard.
+    let findToken: Int
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var text: Binding<String>
+        var lastFindToken = 0
+        init(_ text: Binding<String>) { self.text = text }
+        func controlTextDidChange(_ note: Notification) { if let f = note.object as? NSSearchField { changed(f) } }
+        @objc func changed(_ f: NSSearchField) { text.wrappedValue = f.stringValue }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let f = NSSearchField()
+        f.placeholderString = "Search title, name, folder, host"
+        f.delegate = context.coordinator
+        f.target = context.coordinator
+        f.action = #selector(Coordinator.changed(_:))
+        f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        f.setAccessibilityLabel("Search the sidebar")
+        context.coordinator.lastFindToken = findToken
+        return f
+    }
+
+    func updateNSView(_ f: NSSearchField, context: Context) {
+        context.coordinator.text = $text
+        if context.coordinator.lastFindToken != findToken {
+            context.coordinator.lastFindToken = findToken
+            Task { @MainActor in _ = f.window?.makeFirstResponder(f) }
+        }
+        // Setting the text would break off what an input method is composing.
+        if let editor = f.currentEditor() as? NSTextView, editor.hasMarkedText() { return }
+        if f.stringValue != text { f.stringValue = text }
+    }
+}
+
 /// One kind of plain row (an HStack) for every flat entry, so AppKit never swaps cell classes.
 struct SidebarRowView: View {
     let row: SidebarRow
@@ -413,10 +563,14 @@ struct SidebarRowView: View {
                 AgentRow(agent: a, showWhere: section != "g")
             }
             .padding(.leading, CGFloat(level) * Space.md)
-        case .loose(let l):
-            LooseRow(session: l)
-        case .remote(let r):
-            RemoteRow(session: r)
+        case .connection(let a):
+            ConnectionRow(agent: a)
+        case .elsewhere(let s):
+            ElsewhereRow(session: s)
+        case .hiddenAgent(let a):
+            HiddenRow(agent: a)
+        case .hiddenElsewhere(let s):
+            HiddenElsewhereRow(session: s)
         case .empty:
             HStack(spacing: 0) {
                 SidebarEmpty(query: query, clear: clear)
@@ -481,8 +635,7 @@ struct HeaderRow: View {
     }
 
     private var labelButton: some View {
-        let helpText: String = id == "hdr:desktop" ? "These run inside the Claude desktop app, which keeps them alive. Nothing to protect."
-            : (collapsible ? "Click to expand/collapse" : title)
+        let helpText: String = collapsible ? "Click to expand/collapse" : title
         return Button(action: { if collapsible { toggle() } }) { labelContent }
             .buttonStyle(.plain)
             .help(helpText)
@@ -509,8 +662,8 @@ struct HeaderRow: View {
     }
 
     private var a11yText: String {
-        var t: String = "\(title), \(tally.count) agents"
-        if tally.needs > 0 { t += ", \(tally.needs) need you" }
+        var t: String = tally.count > 0 ? "\(title), \(tally.count) agents" : title
+        if tally.needs > 0 { t += ", \(needYou(tally.needs))" }
         if tally.working > 0 { t += ", \(tally.working) working" }
         if tally.idle > 0 { t += ", \(tally.idle) idle" }
         if collapsible { t += isOpen ? ", expanded" : ", collapsed" }
@@ -532,127 +685,130 @@ struct HeaderRow: View {
 
     static func icon(_ id: String) -> String {
         if id == "hdr:needs" { return "exclamationmark.circle.fill" }
-        if id == "hdr:loose" { return "exclamationmark.triangle.fill" }
-        if id == "hdr:desktop" { return "desktopcomputer" }
-        if id == "hdr:claude" { return "cloud" }
+        if id == "hdr:elsewhere" { return "arrow.up.forward.app" }
+        if id == "hdr:projects" { return "cloud" }
+        if id == "hdr:links" { return "antenna.radiowaves.left.and.right" }
         if id == "hdr:pinned" { return "pin.fill" }
+        if id == "hdr:hidden" { return "eye.slash" }
         if id == "hdr:agents" { return "rectangle.3.group" }
         if id.hasPrefix("hdr:p:") { return "folder" }
         return id == "hdr:h:This Mac" ? "laptopcomputer" : "server.rack"
     }
 }
 
-/// One unprotected Claude session (AC-PROTECT): warning glyph, name, host, risk badge and a Protect / Resume button.
-struct LooseRow: View {
+/// A hidden agent under "Hidden": its name and "Show".
+struct HiddenRow: View {
     @EnvironmentObject var engine: Engine
-    let session: LooseSession
-
-    private var badge: String {
-        switch session.risk {
-        case "ssh": return "SSH drop kills it"
-        case "window": return "Window close kills it"
-        case "desktop": return "Claude desktop"
-        case "ended": return "Ended"
-        default: return session.risk
-        }
-    }
-    private var verb: String { session.ended ? "Resume" : "Protect" }
-    private var isDesktop: Bool { session.risk == "desktop" }
-    private var tint: Color { session.ended || isDesktop ? Theme.muted : Theme.waiting }
-    private var shownName: String { session.name.isEmpty ? session.ref : session.name }
-
-    private var secondary: String {
-        if isDesktop { return "Runs inside the Claude app" }
-        if session.isSelf { return "This is the Claude session you're using now" }
-        return "\(session.host) · \(badge)"
-    }
-
-    private var glyph: some View {
-        let sym: String = isDesktop ? "desktopcomputer" : (session.ended ? "arrow.counterclockwise.circle" : "exclamationmark.triangle.fill")
-        return Image(systemName: sym).font(.caption).foregroundStyle(tint).frame(width: 14)
-    }
-
-    private var labels: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: Space.xs + 2) {
-                glyph
-                Text(shownName).font(.system(size: Theme.fRow, weight: .medium)).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
-            }
-            Text(secondary).font(.system(size: Theme.fSecondary)).foregroundStyle(isDesktop || session.isSelf ? Theme.muted : tint).lineLimit(1)
-                .padding(.leading, 14 + Space.xs + 2)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var button: some View {
-        let help: String = session.isSelf ? "This is the session running tade" : "\(verb) \(shownName): keep it running in Tade"
-        return Button(verb) { LooseAction.confirm(session, engine: engine) }
-            .controlSize(.small)
-            .buttonStyle(.bordered)
-            .fixedSize()
-            .help(help)
-            .accessibilityLabel("\(verb) \(shownName)")
-    }
-
-    private var windowButton: some View {
-        Button("Open") { openWindow() }
-            .controlSize(.small)
-            .buttonStyle(.bordered)
-            .fixedSize()
-            .help("Bring the terminal window running this session to the front")
-    }
-
-    private func openWindow() {
-        if session.ended || session.isSelf { return }
-        var args = ["focus", session.ref]
-        if session.host != "This Mac" && session.host != "local" && !session.host.isEmpty { args += ["--host", session.host] }
-        DispatchQueue.global().async {
-            let r = Shell.tade(args)
-            DispatchQueue.main.async {
-                if r.code != 0 { HistoryModel.alert("Could not open the window", r.out) }
-            }
-        }
-    }
+    let agent: Agent
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            labels
-            if !isDesktop && !session.isSelf {
-                HStack(spacing: Space.xs + 2) {
-                    Spacer(minLength: 0)
-                    if !session.ended { windowButton }
-                    button
-                }
-            }
+        HStack(spacing: Space.xs + 2) {
+            Text(agent.name)
+                .font(.system(size: Theme.fSecondary))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: Space.xs)
+            Button("Show") { engine.unhide(agent) }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .fixedSize()
+                .accessibilityLabel("Show \(agent.name)")
         }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if !isDesktop { openWindow() } }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(shownName) on \(session.host), \(badge)")
-        .accessibilityAction(named: "Open its window") { if !isDesktop { openWindow() } }
-        .accessibilityAction(named: verb) { if !session.isSelf && !isDesktop { LooseAction.confirm(session, engine: engine) } }
+        .padding(.vertical, 1)
     }
 }
 
-/// One session started from Claude (AC-RC): state, name, host, folder. A plain selectable row like an agent row;
-/// selecting it shows the live conversation in the detail area (AC-RCTERM).
-struct RemoteRow: View {
-    let session: RemoteSession
+/// A hidden conversation from elsewhere: its name and "Show".
+struct HiddenElsewhereRow: View {
+    @EnvironmentObject var engine: Engine
+    let session: ElsewhereSession
 
-    private var waiting: Bool { session.status == "waiting" }
-
-    /// "Waiting for you" comes first so a narrow sidebar never cuts it off.
-    private var secondary: String {
-        var parts: [String] = [session.hostName]
-        if !session.folder.isEmpty { parts.append(session.folder) }
-        if waiting {
-            parts.insert(session.statusWord, at: 0)
-        } else {
-            parts.append(session.statusWord)
+    var body: some View {
+        HStack(spacing: Space.xs + 2) {
+            Text(session.shownName)
+                .font(.system(size: Theme.fSecondary))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: Space.xs)
+            Button("Show") { engine.unhide(session) }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .fixedSize()
+                .accessibilityLabel("Show \(session.shownName)")
         }
-        return parts.joined(separator: " · ")
+        .padding(.vertical, 1)
     }
+}
+
+/// "✕" of a row (AC-CLOSE). The second click of a double click does nothing, so it can not close the next row.
+struct CloseButton: View {
+    let name: String
+    let busy: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            if let e = NSApp.currentEvent, e.type == .leftMouseUp || e.type == .leftMouseDown, e.clickCount > 1 { return }
+            action()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: Theme.fSecondary, weight: .semibold))
+                .foregroundStyle(Theme.text)
+                .frame(width: 24, height: 24)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.14)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .help("Close")
+        .accessibilityLabel("Close \(name)")
+    }
+}
+
+extension View {
+    /// The state word or kind gives its place to "✕". The button lies over it, so the row keeps its height.
+    func closeSlot(_ shown: Bool, name: String, busy: Bool, action: @escaping () -> Void) -> some View {
+        opacity(shown ? 0 : 1)
+            .frame(minWidth: 24, alignment: .trailing)
+            .overlay(alignment: .trailing) {
+                if shown { CloseButton(name: name, busy: busy, action: action) }
+            }
+    }
+}
+
+/// ⌘⌫ beside "Close" in a row's menu. The key itself is read by `Engine.closeKey`, which knows who has the keyboard;
+/// should the menu item get it too, it does nothing.
+@MainActor func closeFromMenu(_ action: () -> Void) {
+    if let e = NSApp.currentEvent, e.type == .keyDown, e.keyCode == 51 { return }
+    action()
+}
+
+/// One conversation from elsewhere (AC-ELSEWHERE): a plain selectable row like an agent row, with "✕" under the
+/// pointer and when selected. Its other actions are in the context menu.
+@MainActor
+struct ElsewhereRow: View {
+    @EnvironmentObject var engine: Engine
+    let session: ElsewhereSession
+    @State private var hover = false
+
+    private var showClose: Bool {
+        !session.inProjects && (hover || engine.selectedElsewhere?.id == session.id)
+    }
+
+    /// Under "Claude projects" the host and the state; elsewhere also where it runs.
+    private var secondary: String {
+        let line: String = session.inProjects ? session.hostName + " · " + session.stateWord.lowercased() : session.whereLine
+        return twin && !session.folder.isEmpty ? line + " · " + session.folder : line
+    }
+    /// Another row of the same group has the same large text: the folder tells them apart.
+    private var twin: Bool {
+        engine.listedElsewhere.filter { (s: ElsewhereSession) -> Bool in
+            s.inProjects == session.inProjects && s.shownName == session.shownName
+        }.count > 1
+    }
+    private var risk: String { session.inProjects ? "" : session.riskText }
 
     private var titleLine: some View {
         HStack(spacing: 6) {
@@ -663,61 +819,76 @@ struct RemoteRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                Image(systemName: kindSymbol(session.kindWord)).font(.system(size: Theme.fMicro)).foregroundStyle(.secondary)
+                Text(session.kindWord).font(.system(size: Theme.fMicro)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .closeSlot(showClose, name: session.shownName, busy: engine.closing.contains(session.id)) { engine.close(session) }
         }
     }
 
-    private var labels: some View {
-        let tint: Color = waiting ? Theme.waiting : Theme.muted
+    private var secondLine: some View {
+        let tint: Color = session.waiting ? Theme.waiting : Theme.muted
+        var line: Text = Text(secondary).foregroundColor(tint)
+        if !risk.isEmpty { line = line + Text(" · " + risk).foregroundColor(Theme.waiting) }
+        return line
+            .font(.system(size: Theme.fSecondary))
+            .lineLimit(2)
+            .truncationMode(.tail)
+            .padding(.leading, 22)
+    }
+
+    var body: some View {
+        let extra: String = risk.isEmpty ? "" : ", " + risk
+        let label: String = "\(session.shownName), \(session.kindWord), \(secondary)\(extra)"
         return VStack(alignment: .leading, spacing: 2) {
             titleLine
-            Text(secondary)
-                .font(.system(size: Theme.fSecondary))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            secondLine
+        }
+        .padding(.vertical, 1)
+        .contentShape(Rectangle())
+        .opacity(engine.closing.contains(session.id) ? 0.4 : 1)
+        .onHover { hover = $0 }
+        .help(session.fullText)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+        .contextMenu { ElsewhereActions(engine: engine, session: session, inRowMenu: true) }
+    }
+}
+
+/// A `claude remote-control` server under "Connections" (AC-LINKSTOP, AC-ELSEWHERE).
+struct ConnectionRow: View {
+    @EnvironmentObject var engine: Engine
+    let agent: Agent
+
+    private var secondary: String {
+        guard let n = agent.children else { return agent.hostLabel + " · connection" }
+        return agent.hostLabel + " · " + (n == 1 ? "1 conversation" : "\(n) conversations")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                StateIcon(state: agent.iconState)
+                Text(agent.displayName)
+                    .font(.system(size: Theme.fRow, weight: .medium))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            Text(secondary).font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.muted).lineLimit(1)
                 .padding(.leading, 22)
         }
         .padding(.vertical, 1)
         .contentShape(Rectangle())
-    }
-
-    var body: some View {
-        let label: String = "Show the live conversation: \(session.shownName), \(secondary)"
-        return labels
-            .help("Open the live conversation")
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(label)
-    }
-}
-
-enum LooseAction {
-    static func message(_ l: LooseSession) -> String {
-        let name: String = l.name.isEmpty ? l.ref : l.name
-        var t = "Keep \(name) running in Tade? It will keep running after its window closes. The old window stops, and the conversation continues here."
-        if l.risk == "desktop" { t += "\n\nClaude desktop may restart this session; close it there to avoid two copies." }
-        return t
-    }
-
-    @MainActor static func confirm(_ l: LooseSession, engine: Engine) {
-        let alert = NSAlert()
-        alert.messageText = l.ended ? "Resume here?" : "Keep this session running?"
-        alert.informativeText = message(l)
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        run(l, engine: engine)
-    }
-
-    @MainActor static func run(_ l: LooseSession, engine: Engine) {
-        engine.runResult(["protect", "--yes", l.ref]) { ok, out in
-            let text: String = out.trimmingCharacters(in: .whitespacesAndNewlines)
-            let last: String = text.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-            if ok, !last.isEmpty {
-                engine.flash("Protected → \(last)")
-                engine.selectWhenAppears(last)
-            } else {
-                engine.flash(text.isEmpty ? "Protect failed" : text, error: true, seconds: 8)
-            }
+        .help(agent.name + "\n" + agent.dir)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(agent.displayName), \(secondary)")
+        .opacity(engine.closing.contains(agent.name) ? 0.4 : 1)
+        .contextMenu {
+            Button("Open in Terminal") { engine.openInTerminal(agent) }
+            Divider()
+            Button("Disconnect…", role: .destructive) { engine.close(agent) }
         }
     }
 }
@@ -757,7 +928,7 @@ struct GroupLabel: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title), \(tally.count) agents" + (tally.needs > 0 ? ", \(tally.needs) need you" : ""))
+        .accessibilityLabel("\(title), \(tally.count) agents" + (tally.needs > 0 ? ", \(needYou(tally.needs))" : ""))
     }
 }
 
@@ -775,7 +946,7 @@ struct SidebarEmpty: View {
                 Text("tade engine is not running").font(.callout.weight(.medium))
                 Text("Retrying automatically. Run `tade up` in a terminal if it keeps failing.")
                     .font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
-            } else if engine.agents.isEmpty {
+            } else if !engine.agents.contains(where: { !$0.isServer }) {
                 Image(systemName: "rectangle.3.group").foregroundStyle(.secondary)
                 Text("No agents yet").font(.callout.weight(.medium))
                 Button("New agent") { engine.showNew = true }.controlSize(.small)
@@ -836,6 +1007,12 @@ struct AgentRow: View {
     }
 
     private var isCompact: Bool { engine.density == "compact" && !agent.attn }
+    /// The old entry of this moved conversation was opened again (AC-MOVED).
+    private var runsTwice: Bool {
+        engine.elsewhere.contains { (s: ElsewhereSession) -> Bool in s.copyOf == agent.name }
+    }
+    private var showClose: Bool { !agent.isServer && (hover || engine.selection == agent.name) }
+    private var busy: Bool { engine.closing.contains(agent.name) }
     private var showReply: Bool { agent.attn && !agent.readOnly && (hover || engine.selection == agent.name) }
     private var promptText: String { engine.prompts[agent.name]?.line ?? "" }
 
@@ -846,7 +1023,9 @@ struct AgentRow: View {
     }
 
     @ViewBuilder private var compactCtx: some View {
-        if isCompact, let p = agent.ctxPercent {
+        if isCompact && agent.isServer {
+            Text(agent.connectionShort).font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.muted)
+        } else if isCompact, let p = agent.ctxPercent {
             let label: String = "\(Int(p.rounded()))%" + (p > 80 ? "!" : "")
             Text(label).font(.system(size: Theme.fSecondary).monospacedDigit()).foregroundStyle(ctxColor)
         }
@@ -858,8 +1037,9 @@ struct AgentRow: View {
         if agent.worktree != nil { Image(systemName: "arrow.triangle.pull").font(.system(size: Theme.fMicro)).foregroundStyle(.secondary) }
     }
 
+    /// A connection says its words on the second line, where there is room.
     private var stateWordView: some View {
-        Text(agent.stateWord)
+        Text(agent.isServer ? "" : agent.stateWord)
             .font(.system(size: Theme.fSecondary, weight: .semibold))
             .foregroundStyle(stateColor(agent.state))
             .lineLimit(1)
@@ -870,7 +1050,7 @@ struct AgentRow: View {
     private var titleLine: some View {
         let weight: Font.Weight = agent.attn ? .semibold : .medium
         return HStack(spacing: 6) {
-            StateIcon(state: agent.state, pulse: true)
+            StateIcon(state: agent.iconState, pulse: true)
             Text(agent.displayName)
                 .font(.system(size: Theme.fRow, weight: weight))
                 .foregroundStyle(Theme.text)
@@ -878,13 +1058,19 @@ struct AgentRow: View {
             modeIcons
             Spacer(minLength: 4)
             compactCtx
-            stateWordView
-            Image(systemName: kindSymbol(agent.agent)).font(.system(size: Theme.fMicro)).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                stateWordView
+                Image(systemName: kindSymbol(agent.agent)).font(.system(size: Theme.fMicro)).foregroundStyle(.secondary)
+            }
+            .closeSlot(showClose, name: agent.displayName, busy: busy) { engine.close(agent) }
+            .layoutPriority(1)
         }
     }
 
     @ViewBuilder private var detailText: some View {
-        if agent.attn && !promptText.isEmpty {
+        if agent.isServer {
+            Text(agent.connectionWords).font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.tail)
+        } else if agent.attn && !promptText.isEmpty {
             Text(promptText).font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.tail)
         } else {
             Text(secondLine).font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.tail)
@@ -894,7 +1080,7 @@ struct AgentRow: View {
     @ViewBuilder private var detailTrailing: some View {
         if showReply {
             InlineReply(agent: agent).layoutPriority(2)
-        } else {
+        } else if !agent.isServer {
             ContextLine(ctx: agent.ctx)
         }
     }
@@ -902,6 +1088,9 @@ struct AgentRow: View {
     private var detailLine: some View {
         let minH: CGFloat = agent.attn ? 22 : 0
         return HStack(spacing: 6) {
+            if runsTwice {
+                Text("runs twice").font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.waiting).fixedSize()
+            }
             detailText
             Spacer(minLength: 4)
             detailTrailing
@@ -918,6 +1107,7 @@ struct AgentRow: View {
     private var a11yText: String {
         var t: String = "\(agent.displayName), \(agent.agent), \(agent.stateWord), \(agent.projectLabel)"
         if agent.attn && !promptText.isEmpty { t += ", asking: \(promptText)" }
+        if runsTwice { t += ", runs twice" }
         if let p = agent.ctxPercent { t += ", context \(Int(p.rounded())) percent" }
         return t
     }
@@ -939,19 +1129,31 @@ struct AgentRow: View {
         Button("Open in Terminal") { engine.openInTerminal(agent) }
         if !agent.readOnly {
             Button(agent.pinned ? "Unpin" : "Pin") { engine.pin(agent) }
-            Divider()
-            Button("Stop agent", role: .destructive) { engine.kill(agent) }
+        }
+        Divider()
+        if agent.isServer {
+            Button("Disconnect…", role: .destructive) { engine.close(agent) }
+        } else {
+            Button("Close") { closeFromMenu { engine.close(agent) } }
+                .keyboardShortcut(.delete, modifiers: .command)
+            if agent.canDelete {
+                Button("Delete conversation…", role: .destructive) { engine.delete(CloseTarget(agent)) }
+            }
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             titleLine
-            if !isCompact { detailLine }
+            if !isCompact || runsTwice { detailLine }
         }
         .padding(.vertical, 1)
         .background(rowBackground)
+        .opacity(busy ? 0.4 : 1)
         .onHover { hover = $0 }
+#if UITEST
+        .onReceive(NotificationCenter.default.publisher(for: .uitestHover)) { hover = ($0.object as? String) == agent.name }
+#endif
         .accessibilityElement(children: .contain)
         .accessibilityLabel(a11yText)
         .help(helpText)
@@ -978,11 +1180,11 @@ struct HeaderStat: View {
 struct StatusChips: View {
     @EnvironmentObject var engine: Engine
 
-    /// Agents plus "From Claude" rows.
+    /// Agents plus conversations from elsewhere; connections and hidden ones are neither.
     private func count(_ f: StatusFilter) -> Int {
-        let agents: Int = engine.agents.filter { (a: Agent) -> Bool in f.accepts(a) }.count
-        let remote: Int = engine.remote.filter { (r: RemoteSession) -> Bool in f.acceptsRemote(r) }.count
-        return agents + remote
+        let agents: Int = engine.agents.filter { (a: Agent) -> Bool in !a.isServer && f.accepts(a) }.count
+        let others: Int = engine.listedElsewhere.filter { (s: ElsewhereSession) -> Bool in f.acceptsElsewhere(s) }.count
+        return agents + others
     }
 
     var body: some View {
@@ -1040,6 +1242,7 @@ struct StateIcon: View {
         case "waiting", "needs-input": return "exclamationmark.circle.fill"
         case "done": return "checkmark.circle.fill"
         case "error": return "xmark.octagon.fill"
+        case "link": return "antenna.radiowaves.left.and.right"
         default: return "circle"
         }
     }
@@ -1106,11 +1309,12 @@ struct TotalsBar: View {
     @EnvironmentObject var engine: Engine
 
     var body: some View {
-        let t = Tally(engine.agents)
+        // Connections and hidden agents are not agents. Conversations from elsewhere count as waiting / working (as
+        // in the filter chips), not as agents.
+        let t = Tally(engine.agents.filter { !$0.isServer })
         let cost = engine.agents.reduce(0.0) { $0 + ($1.ctx?.costValue ?? 0) }
-        // "From Claude" rows count as waiting / working (as in the filter chips); "agents" stays agents only.
-        let waiting: Int = t.needs + engine.remote.filter { (r: RemoteSession) -> Bool in StatusFilter.needs.acceptsRemote(r) }.count
-        let working: Int = t.working + engine.remote.filter { (r: RemoteSession) -> Bool in StatusFilter.working.acceptsRemote(r) }.count
+        let waiting: Int = t.needs + engine.waitingElsewhere.count
+        let working: Int = t.working + engine.listedElsewhere.filter { $0.isWorking }.count
         HStack(spacing: Space.md) {
             stat("\(t.count)", "agents", "rectangle.3.group", .secondary)
             stat("\(waiting)", "waiting", "exclamationmark.circle.fill", waiting > 0 ? Theme.waiting : .secondary)

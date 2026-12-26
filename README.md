@@ -64,7 +64,7 @@ Start your Claude conversations in tade. On the computer you type in a normal te
 
 This uses Claude Code's own [Remote Control](https://code.claude.com/docs/en/remote-control), so it needs a paid Claude plan and Claude Code signed in with that account; an API key does not work. Without it the agent still starts, only not on your phone. Your messages and the agent's output then go through Anthropic's servers to your phone. tade itself sends nothing.
 
-**Conversations you started somewhere else.** Those from the Claude app or claude.ai that run on your machines are listed under "From Claude" and can be read as a terminal. In the Mac app, "Move to Tade" continues one as an agent you type in, with its whole history. The Claude app then shows a second entry for it; archive the old one there and do not use it again. See [Known limits](#known-limits) for the reason. A conversation that a Claude project runs can not be moved.
+**Conversations you started somewhere else.** The Mac app lists them under "Elsewhere": Claude conversations from the Claude app, claude.ai or another terminal window. Open one and type: tade asks once, stops the other copy and continues it here with its history. On the command line: `tade elsewhere` and `tade continue <ref>`. For a conversation from the Claude app, that app then shows a second entry; archive the old one there and do not use it again. See [Known limits](#known-limits) for the reason. A conversation that a Claude project runs can only be read here; you answer it in the project.
 
 ## Permissions
 
@@ -74,7 +74,7 @@ Read this before you use `flow`, `fanout` or the `ops` role.
 - `tade flow` (its coding and commit steps), `tade fanout` and `tade -p --role ops` run **without permission questions**, because nobody is there to answer. They use each CLI's own switch, such as `--dangerously-skip-permissions`. tade prints a line on stderr when it does this.
 - `fanout` works in separate git worktrees. That keeps changes apart; it is not a sandbox. `flow` works directly in your folder.
 - To make `ops` ask again, set `"yolo": false` for that role in `~/.tade/config.json`.
-- Sessions tade did not start are read-only unless you send to them yourself. tade never kills them.
+- Sessions tade did not start are read-only unless you send to them yourself. tade closes one only when you ask for it and confirm; see [below](#link-the-tmux-sessions-you-already-have).
 
 [SECURITY.md](SECURITY.md) says what the vault, the web page and the chat bridge protect against, and what they do not.
 
@@ -99,7 +99,7 @@ Measured on 2026-12-20 on one MacBook Pro (macOS 15.6), a tade build from before
 `claude` `codex` `grok` `agy` `muse` `gemini` `opencode` `copilot` `cursor` (`cursor-agent`) `kimi` `crush`.
 Same flags everywhere (`--model --json --yolo`); `kimi`/`crush` are interactive only until you add a
 `headless` command in `~/.tade/config.json`. `tade doctor` shows which of them are on your PATH.
-Linked tmux sessions running any of these are recognised (gemini/copilot run under node: tade reads the pane title).
+Which of them can do what is in [ROADMAP.md](ROADMAP.md). Linked tmux sessions running any of these are recognised (gemini/copilot run under node: tade reads the pane title).
 Context for gemini comes from its footer (`NN% context left`).
 
 ## 20–50 agents at a glance
@@ -169,7 +169,19 @@ tade send mac-mini/api "spec is ready"     # typed into that session
 tade ask local/blog "status?"              # waits until its screen settles, returns the new output
 tade show mac-mini/api                     # open it in the stage (↵ in the sidebar)
 ```
-tade never kills those sessions; `x` only closes its viewer.
+tade never closes those sessions by itself, and `tade kill` refuses them. You can:
+```sh
+tade close mac-mini/api                    # asks first; do it with --yes --pid N as it says
+tade hide mac-mini/api                     # remove it from the list; it keeps running (tade unhide brings it back)
+```
+Closing ends only the agent, not your terminal window. The Mac app has Close in the row's menu; in the sidebar, `x` asks.
+
+### Close and delete
+`tade close <agent|ref>` puts a conversation away: the agent ends and the conversation stays in Past conversations (`tade history resume <id> --name <name>` opens it again). It asks when the agent works, waits for you, has a worktree with changes, or was not started by tade.
+
+`tade delete <agent|ref|session id>` closes it and moves its files into one folder in `~/.Trash` of the machine that holds them (`~/.tade/trash` when the Trash can not be written), with a text file that names the original places. Nothing is removed. It always asks, refuses what a Claude project runs, and leaves an entry in the Claude app, which you delete there.
+
+A row that says "Connection" is a `claude remote-control` server: it lets your phone and Claude projects start conversations on that machine. Disconnecting it (`tade close`) also ends the conversations that run through it.
 
 ## Vault: credentials per AI
 ```sh
@@ -205,9 +217,9 @@ keep no token logs, so they show `n/a` unless their screen prints a number. Side
 Messages are stored per recipient in `~/.tade/bus` and typed into the recipient's pane. `tade ask` waits for an answer to its own question (`tade send <you> --re <id> "…"`). There is no read receipt: a message to an agent that is not running waits in its inbox, and `tade send` says so.
 
 ## Known limits
-- **"From Claude" is being reworked.** In 0.1.0 a conversation that was started from the Claude app or claude.ai is read-only in tade until you move it. This part is awkward to use and will change in the next version.
 - **Moving a conversation to tade adds an entry in the Claude app.** Claude Code gives a conversation that was started from the Claude app or claude.ai a new id there when it continues in a terminal (seen with 2.1.356 to 2.1.358). The history comes along, the entry does not. We found no command that archives the old entry, so you do that by hand. A message to the old entry starts a second copy that does not know what you do in tade; tade marks that row "Second copy". Conversations started in tade do not have this problem.
 - **tade can not join a conversation that is already running elsewhere.** Claude Code's docs describe `claude -p "…" --cloud <id>`, which [sends one message](https://code.claude.com/docs/en/claude-code-on-the-web#send-follow-ups-from-the-cli), but no way to open the running conversation in a terminal. On the account we tested, `claude --cloud <id>` answered that this is not enabled for that account. If your account can do it, please open an issue.
+- **Continuing a conversation from elsewhere works for Claude only.** `codex`, `grok`, `agy`, `muse` and the others can be started, watched and typed into in tade and in linked sessions. When they run in a plain terminal window or in their vendor's app, tade does not list them, and `tade restore` starts them with a new conversation. [ROADMAP.md](ROADMAP.md) says what is planned.
 - **The Mac app is built from source.** There is no signed download yet.
 
 ## Remove

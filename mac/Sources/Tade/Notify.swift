@@ -7,8 +7,8 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
     var onSelect: ((String) -> Void)?
-    /// Click on the alert of a session started from Claude (its bridge id).
-    var onSelectRemote: ((String) -> Void)?
+    /// Click on the alert of a conversation from elsewhere (its id).
+    var onSelectElsewhere: ((String) -> Void)?
 
     private let q = DispatchQueue(label: "tade.notifier")
     private var native = false
@@ -30,8 +30,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         send(title: title, body: body, identifier: "tade.agent.\(agent)", key: "agent", value: agent)
     }
 
-    func postRemote(title: String, body: String, bridgeID: String) {
-        send(title: title, body: body, identifier: "tade.remote.\(bridgeID)", key: "remote", value: bridgeID)
+    func postElsewhere(title: String, body: String, id: String) {
+        send(title: title, body: body, identifier: "tade.elsewhere.\(id)", key: "elsewhere", value: id)
     }
 
     private func send(title: String, body: String, identifier: String, key: String, value: String) {
@@ -80,8 +80,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         if let name = response.notification.request.content.userInfo["agent"] as? String {
             DispatchQueue.main.async { self.onSelect?(name) }
         }
-        if let id = response.notification.request.content.userInfo["remote"] as? String {
-            DispatchQueue.main.async { self.onSelectRemote?(id) }
+        if let id = response.notification.request.content.userInfo["elsewhere"] as? String {
+            DispatchQueue.main.async { self.onSelectElsewhere?(id) }
         }
         completionHandler()
     }

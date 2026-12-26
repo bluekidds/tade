@@ -43,6 +43,9 @@ func remoteNewScript(dir, session, agentCmd string, sid ...string) string {
 
 const reusedMark = "TADE_REUSED|"
 
+// movedMark stands in an agent command for movedName of the session it is started in.
+const movedMark = "TADE_MOVED_NAME"
+
 // remoteReuseScript starts agentCmd in the finished pane of conversation sid, if the host still lists one, so that
 // its row and name stay. It prints nothing when there is none. respawn-pane without -k never touches a running one.
 func remoteReuseScript(dir, sid, agentCmd string) string {
@@ -50,10 +53,15 @@ func remoteReuseScript(dir, sid, agentCmd string) string {
 		return `true`
 	}
 	t := `tmux -u -L ` + remoteSocket + ` `
+	cmd, name := shellQuote(agentCmd), ""
+	if head, tail, ok := strings.Cut(agentCmd, movedMark); ok { // the name is known only once the pane is found
+		name = `n=$(printf 'Tade-%s' "${l#*|}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-64); `
+		cmd = shellQuote(head) + `"$n"` + shellQuote(tail)
+	}
 	return `l=$(` + t + `list-panes -a -F '#{pane_dead}|#{@tade_sid}|#{pane_id}|#{session_name}' 2>/dev/null | ` +
-		`awk -F'|' '$1=="1" && $2=="` + sid + `" {print $3"|"$4; exit}'); [ -n "$l" ] || exit 0; ` +
-		`d=` + shellQuote(dir) + `; ` + remoteExpandDir +
-		t + `respawn-pane -t "${l%%|*}" -c "$d" ` + shellQuote(agentCmd) + ` || exit 4; echo "` + reusedMark + `$l"`
+		`awk -F'|' '$1=="1" && $2=="` + sid + `" && index($4,"` + termSessPrefix + `")!=1 {print $3"|"$4; exit}'); [ -n "$l" ] || exit 0; ` +
+		`d=` + shellQuote(dir) + `; ` + remoteExpandDir + name +
+		t + `respawn-pane -t "${l%%|*}" -c "$d" ` + cmd + ` || exit 4; echo "` + reusedMark + `$l"`
 }
 
 // parseReused reads the line of remoteReuseScript: session name and pane id, or "" for both.
@@ -164,6 +172,36 @@ func phoneRecord(sid string) (name string, ok bool) {
 		}
 	}
 	return name, ok
+}
+
+// phoneName is the Remote Control name recorded for sid, else fallback.
+func phoneName(sid, fallback string) string {
+	if n, ok := phoneRecord(sid); ok {
+		return n
+	}
+	return fallback
+}
+
+// movedName is the Remote Control name of a moved conversation (AC-MOVED), in the form keepFlags accepts.
+func movedName(agent string) string {
+	n := cleanName("Tade-" + agent)
+	return n[:min(len(n), 64)]
+}
+
+// withPhoneName replaces any --remote-control flag of the kept flags by one with this name.
+func withPhoneName(kept []string, name string) []string {
+	var out []string
+	for i := 0; i < len(kept); i++ {
+		switch k := kept[i]; {
+		case k == "--remote-control":
+			if i+1 < len(kept) && !strings.HasPrefix(kept[i+1], "-") {
+				i++
+			}
+		case !strings.HasPrefix(k, "--remote-control="):
+			out = append(out, k)
+		}
+	}
+	return append(out, "--remote-control", name)
 }
 
 // defaultSessionName is "<agent>-<basename(dir)>" (basename of "~" / "/" falls back to "home" / "root").

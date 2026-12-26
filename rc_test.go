@@ -381,25 +381,30 @@ func TestRCSidebar(t *testing.T) {
 	s := &Sidebar{cfg: loadConfig(), w: 80, h: 30, states: map[string]State{}, ctxs: map[string]Ctx{}, collapsed: map[string]bool{}}
 	s.build()
 	for _, r := range s.rows {
-		if strings.Contains(r.text, "FROM CLAUDE") {
+		if strings.Contains(r.text, "VIEW ONLY") {
 			t.Fatal("group must be hidden when empty")
 		}
 	}
-	s.loose = []looseRow{{Ref: "local/aaaaaaaa", Name: "proj", Host: "local", Risk: "window", Alive: true}}
+	s.loose = []looseRow{{Ref: "local/aaaaaaaa", Name: "proj", Host: "local", Risk: "window", Alive: true, Project: new(bool)}}
 	s.remote = buildRemote("", parseLooseOutput(rcAlive(rcMiniFiles())))
+	yes := true
+	for i := range s.remote {
+		s.remote[i].Project = &yes
+	}
 	parent := Pane{Name: "local/site-team-hq", Session: "site-team-hq", ID: "%7", Ext: true, Sock: "/x", Project: "local · tmux"}
 	s.ext = []Pane{parent}
 	s.states[parent.key()] = Idle
+	s.collapsed["projects"] = false
 	s.build()
 	hdr, loose, first := -1, -1, -1
 	for i, r := range s.rows {
-		if strings.Contains(r.text, "FROM CLAUDE (4)") {
+		if strings.Contains(r.text, "PROJECTS · VIEW ONLY (4)") {
 			hdr = i
 		}
-		if strings.Contains(r.text, "NOT PROTECTED") {
+		if strings.Contains(r.text, "ELSEWHERE (1)") {
 			loose = i
 		}
-		if r.kind == rRemote && first < 0 {
+		if r.kind == rView && first < 0 {
 			first = i
 		}
 		if r.kind == rAgent && r.state != Working {
@@ -409,7 +414,7 @@ func TestRCSidebar(t *testing.T) {
 	if loose < 0 || hdr <= loose || first != hdr+1 {
 		t.Fatalf("loose=%d hdr=%d first=%d", loose, hdr, first)
 	}
-	if r := s.rows[first]; r.state != Working || !strings.Contains(r.text, "local · site-team-hq") || !strings.Contains(r.text, "site-team-hq-f0") {
+	if r := s.rows[first]; r.state != Working || !strings.Contains(r.text, "claude · Claude app · local") || !strings.Contains(r.text, "site-team-hq-f0") {
 		t.Errorf("row: %v %q", r.state, r.text)
 	}
 	s.cur = first
@@ -420,7 +425,7 @@ func TestRCSidebar(t *testing.T) {
 	}
 	s.handle("T")
 	if s.pr != nil || len(opened) != 0 {
-		t.Fatal("T must do nothing on a remote row")
+		t.Fatal("T must do nothing on a view-only row")
 	}
 	s.handle("enter")
 	if len(opened) != 1 || opened[0] != "https://claude.ai/code/"+rcBusyBridge || s.pr != nil {
@@ -429,9 +434,9 @@ func TestRCSidebar(t *testing.T) {
 	if h := footerHints(hintCtx{Remote: true}, 80); !strings.Contains(h, "↵ open") || strings.Contains(h, "reply") {
 		t.Errorf("hint: %q", h)
 	}
-	s.toggleGroup("remote", true)
+	s.toggleGroup("projects", true)
 	for _, r := range s.rows {
-		if r.kind == rRemote {
+		if r.kind == rView {
 			t.Fatal("collapsed group still shows rows")
 		}
 	}
@@ -446,28 +451,26 @@ func TestRCSwiftSources(t *testing.T) {
 		return string(b)
 	}
 	engine, side := read("mac/Sources/Tade/Engine.swift"), read("mac/Sources/Tade/Sidebar.swift")
-	for _, w := range []string{"struct RemoteSession", "decodeIfPresent([RemoteSession].self, forKey: .remote)", `bridgeID = "bridge_id"`} {
+	// AC-ELSEWHERE: the app reads the merged list and no longer merges `remote` and `loose` itself.
+	for _, w := range []string{"decodeIfPresent([ElsewhereSession].self, forKey: .elsewhere)"} {
 		if !strings.Contains(engine, w) {
 			t.Errorf("Engine.swift lacks %q", w)
 		}
 	}
-	_, row, ok := strings.Cut(side, "struct RemoteRow")
-	row, _, ok2 := strings.Cut(row, "enum LooseAction")
+	_, row, ok := strings.Cut(side, "struct ElsewhereRow")
+	row, _, ok2 := strings.Cut(row, "struct ConnectionRow")
 	if !ok || !ok2 {
-		t.Fatal("no RemoteRow")
+		t.Fatal("no ElsewhereRow")
 	}
-	for _, w := range []string{"Protect", "LooseAction", "NSWorkspace", "Button"} {
+	for _, w := range []string{"NSWorkspace", "Button("} {
 		if strings.Contains(row, w) {
-			t.Errorf("remote row mentions %s", w)
+			t.Errorf("elsewhere row mentions %s", w)
 		}
 	}
-	for _, w := range []string{"Open the live conversation", "StateIcon", "accessibilityLabel"} {
+	for _, w := range []string{"StateIcon", "accessibilityLabel", "contextMenu"} {
 		if !strings.Contains(row, w) {
-			t.Errorf("remote row lacks %s", w)
+			t.Errorf("elsewhere row lacks %s", w)
 		}
-	}
-	if !strings.Contains(side, `"From Claude (\(`) {
-		t.Error("no From Claude section")
 	}
 }
 
@@ -521,10 +524,11 @@ func TestRCChatDesktopListed(t *testing.T) {
 	if len(loose) != 1 || loose[0].Ref != rows[0].Ref || loose[0].Name != "workspace-a0" || loose[0].Risk != "desktop" {
 		t.Errorf("must stay in loose: %+v", loose)
 	}
-	if v := visibleLoose(loose, rows); len(v) != 0 {
-		t.Errorf("UIs must leave the duplicate out: %+v", v)
+	if v := buildElsewhere(loose, rows, nil); len(v) != 1 || v[0].Place != placeDesktop || !v[0].OldEntry {
+		t.Errorf("one conversation, one row: %+v", v)
 	}
-	if v := visibleLoose(loose, nil); len(v) != 1 {
+	loose[0].Self = false // set when the tests run under Claude Code
+	if v := buildElsewhere(loose, nil, nil); len(v) != 1 || v[0].Place != placeDesktop {
 		t.Errorf("without a remote row it stays: %+v", v)
 	}
 	e := parseLooseOutput(rcAlive([]string{rcMacFile(1)}))[0]
@@ -602,13 +606,14 @@ func TestRCChatSidebar(t *testing.T) {
 	if len(s.loose) != 1 || len(s.remote) != 1 {
 		t.Fatalf("loose %+v remote %+v", s.loose, s.remote)
 	}
+	s.collapsed["projects"] = false
 	s.build()
 	n := 0
 	for _, r := range s.rows {
-		if r.kind == rLoose || strings.Contains(r.text, "NOT PROTECTED") {
+		if r.kind == rElse || strings.Contains(r.text, "ELSEWHERE") {
 			t.Errorf("duplicate desktop row: %q", r.text)
 		}
-		if r.kind == rRemote {
+		if r.kind == rView {
 			n++
 			if r.state != Waiting || !strings.Contains(r.text, "waiting for you") {
 				t.Errorf("waiting row: %v %q", r.state, r.text)
@@ -622,14 +627,14 @@ func TestRCChatSidebar(t *testing.T) {
 
 // AC-RCTERM: a "From Claude" row is a terminal. (AC-ONEROW is checked in onerow_test.go.)
 func TestRCChatSwiftSources(t *testing.T) {
-	b, err := os.ReadFile("mac/Sources/Tade/RemoteChat.swift")
+	b, err := os.ReadFile("mac/Sources/Tade/ElsewhereViews.swift")
 	if err != nil {
 		t.Fatal(err)
 	}
 	src := string(b)
-	for _, w := range []string{`"follow"`, `"takeover"`, "The copy running in the background stops"} {
+	for _, w := range []string{"session.followArgs", "passive: true"} {
 		if !strings.Contains(src, w) {
-			t.Errorf("RemoteChat.swift lacks %q", w)
+			t.Errorf("ElsewhereViews.swift lacks %q", w)
 		}
 	}
 	// no user-visible "tmux": string literals only, comments may name it

@@ -140,15 +140,16 @@ func TestPhoneSwiftSource(t *testing.T) {
 		t.Error("NewAgentSheet writes the phone setting")
 	}
 	has("Views.swift", views,
-		`engine.remote.filter { (r: RemoteSession) -> Bool in StatusFilter.needs.acceptsRemote(r) }.count`,
-		`return n > 0 ? " · \(n) waiting under From Claude" : ""`,
-		`opens the wall" + fromClaudeWaiting)`)
+		`let waiting: [ElsewhereSession] = engine.waitingElsewhere`,
+		`var text: String = free > 0 ? " · \(free) waiting under Elsewhere" : ""`,
+		`opens the wall" + waitingElsewhere)`)
 
 	readme := read("README.md")
 	start := strings.Index(readme, "## Start in tade, continue on your phone")
+	moved := strings.Index(readme, "Conversations you started somewhere else")
 	limits := strings.Index(readme, "## Known limits")
-	move := strings.Index(readme, "Move to Tade")
-	if start < 0 || limits < 0 || move < 0 || start > limits || start > move {
-		t.Errorf("README order: start %d, known limits %d, move %d", start, limits, move)
+	if start < 0 || moved < 0 || limits < 0 || start > moved || moved > limits {
+		t.Errorf("README order: start %d, moved %d, known limits %d", start, moved, limits)
 	}
+	has("README.md", readme, "](ROADMAP.md)")
 }

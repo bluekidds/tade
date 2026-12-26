@@ -5,18 +5,25 @@ import SwiftTerm
 // MARK: - Live terminal (SwiftTerm running a `tade` command on a real PTY)
 
 /// Container that hosts SwiftTerm's `LocalProcessTerminalView` unsubclassed (SwiftTerm's members are `public`,
-/// not `open`, so they can't be overridden from this module). It adds two things from the outside:
+/// not `open`, so they can't be overridden from this module). It keeps an inset around the terminal in the terminal's
+/// background colour and hides its scroller, and adds two things from the outside:
 ///  - focus reporting (window key state + window.firstResponder, observed via KVO) so the view can draw a ring;
 ///  - ⌘-shortcuts (⌘K ⌘J ⌘F ⌘⇧M ⌘.) go to the app menu instead of the PTY, via a local key-down monitor;
-///  - optionally, it is read-only: keys and ⌘V never reach the program, typed characters are only reported.
+///  - optionally, it is passive (a conversation from elsewhere): it never keeps the keyboard, so no key and no paste
+///    reaches the program; its text can still be selected and copied.
 final class TermHost: NSView {
+    /// Space between the text and the edge of the pane (and the focus ring).
+    static let insetX: CGFloat = 12
+    static let insetY: CGFloat = 8
+
     let terminal: LocalProcessTerminalView
     var onFocusChange: ((Bool) -> Void)?
     /// Set before the view is in a window (⌘J / reply-and-advance): take keyboard focus as soon as it is mounted.
     var focusOnMount = false
-    /// Set for the read-only viewer: a typed q, Ctrl-C or Ctrl-D would end it, so no key reaches it. Called for a
-    /// typed character.
-    var onTypedKey: (() -> Void)?
+    /// Set for the read-only viewer: a typed q, Ctrl-C or Ctrl-D would end it, so it never keeps the keyboard.
+    var passive: Bool = false
+    /// The passive viewer was clicked and gave the keyboard away: the owner may put it somewhere.
+    var onPassiveFocus: (() -> Void)?
 
     private var frObservation: NSKeyValueObservation?
     private var notifTokens: [NSObjectProtocol] = []
@@ -26,14 +33,51 @@ final class TermHost: NSView {
     init(terminal: LocalProcessTerminalView) {
         self.terminal = terminal
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
-        terminal.frame = bounds
-        terminal.autoresizingMask = [.width, .height]
+        hideScroller() // before the first layout: a hidden scroller takes no columns
         addSubview(terminal)
+        placeTerminal()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     deinit { teardown() }
+
+    /// SwiftTerm's own NSScroller is private; it is reached as a subview. The pinned 1.x versions that build with
+    /// Swift 6.1 show it as a grey strip and keep columns free for it, unless it is hidden. The wheel scrolls
+    /// without it. Newer versions hide it themselves and show it only while scrolling.
+    private func hideScroller() {
+        for case let scroller as NSScroller in terminal.subviews { scroller.isHidden = true }
+    }
+
+    /// The terminal takes its columns and rows from its own frame, so they follow the inset.
+    private func placeTerminal() {
+        let w: CGFloat = bounds.width - 2 * TermHost.insetX
+        let h: CGFloat = bounds.height - 2 * TermHost.insetY
+        guard w > 0, h > 0 else { return }
+        terminal.frame = NSRect(x: TermHost.insetX, y: TermHost.insetY, width: w, height: h)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        placeTerminal()
+    }
+
+    /// The inset has the terminal's background colour.
+    override func draw(_ dirtyRect: NSRect) {
+        terminal.nativeBackgroundColor.setFill()
+        bounds.intersection(dirtyRect).fill()
+    }
+
+    /// A click in the inset does what a click on the text does.
+    override func mouseDown(with event: NSEvent) {
+        if terminal.frame.contains(convert(event.locationInWindow, from: nil)) {
+            super.mouseDown(with: event) // passed on by the terminal, which has handled it
+        } else if passive {
+            onPassiveFocus?()
+        } else {
+            focusTerminal()
+        }
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -79,6 +123,10 @@ final class TermHost: NSView {
         if let w = window, w.isKeyWindow, let r = w.firstResponder as? NSView {
             f = (r === terminal) || r.isDescendant(of: terminal)
         }
+        if f && passive {
+            giveUpKeyboard()
+            f = false
+        }
         if f != lastFocused {
             lastFocused = f
             onFocusChange?(f)
@@ -86,18 +134,44 @@ final class TermHost: NSView {
     }
 
     private func route(_ event: NSEvent) -> NSEvent? {
-        if swallowed(event) { return nil }
+        if passive { return routePassive(event) }
         return routeCommandKey(event)
     }
 
-    private func swallowed(_ event: NSEvent) -> Bool {
-        guard let typed = onTypedKey, let w = window, event.window === w, lastFocused else { return false }
+    private var holdsKeyboard: Bool {
+        guard let r = window?.firstResponder as? NSView else { return false }
+        return r === terminal || r.isDescendant(of: terminal)
+    }
+
+    private func giveUpKeyboard() {
+        guard holdsKeyboard, let w = window else { return }
+        w.makeFirstResponder(nil)
+        onPassiveFocus?()
+    }
+
+    /// No key reaches the viewer. ⌘C copies its selection when the field has none of its own.
+    private func routePassive(_ event: NSEvent) -> NSEvent? {
+        guard let w = window, event.window === w, w.attachedSheet == nil else { return event }
         let flags: NSEvent.ModifierFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) {
-            // Pasted text would reach the viewer too; the other shortcuts go their usual way.
-            return (event.charactersIgnoringModifiers ?? "").lowercased() == "v"
+            let key: String = (event.charactersIgnoringModifiers ?? "").lowercased()
+            if key == "c" && copySelection(w) { return nil }
+            if key == "v" && holdsKeyboard { giveUpKeyboard() } // pasted text goes to the field, never to the viewer
+            return event
         }
-        if TermHost.isTyping(event) { typed() }
+        if holdsKeyboard {
+            giveUpKeyboard()
+            // Only a typed character follows the keyboard; q, Ctrl-C and the like are dropped.
+            return TermHost.isTyping(event) && !holdsKeyboard ? event : nil
+        }
+        return event
+    }
+
+    private func copySelection(_ w: NSWindow) -> Bool {
+        if let field = w.firstResponder as? NSTextView, field.selectedRange().length > 0 { return false }
+        guard let text = terminal.getSelection(), !text.isEmpty else { return false }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
         return true
     }
 
@@ -125,7 +199,7 @@ final class TermHost: NSView {
     }
 }
 
-/// One live terminal running `tade <args>`: `term <agent>` for an agent, `follow <ref>` for a "From Claude" session.
+/// One live terminal running `tade <args>`: `term <agent>` for an agent, `follow <ref>` for a conversation elsewhere.
 /// An `.id(…)` on the call site makes SwiftUI build a fresh view (and terminate the old process) whenever the
 /// selection changes or the user taps Reconnect, so at most one such client is alive at a time.
 struct LiveTerminalView: NSViewRepresentable {
@@ -134,9 +208,11 @@ struct LiveTerminalView: NSViewRepresentable {
     var fontSize: CGFloat = 13
     @Binding var focused: Bool
     @Binding var disconnected: Bool
-    var onTypedKey: (() -> Void)? = nil
-    /// Take the keyboard when the view appears, unless the row was reached with a key press.
-    var takesKeyboard: Bool = false
+    /// Read-only: no caret, never first responder.
+    var passive: Bool = false
+    var onPassiveFocus: (() -> Void)? = nil
+    /// The agent shown, for `Engine.insert`.
+    var agentName: String? = nil
 
     /// Moving through the sidebar with the arrow keys must leave the keyboard there.
     static var selectedByKey: Bool {
@@ -149,6 +225,7 @@ struct LiveTerminalView: NSViewRepresentable {
         var closing = false
         var lastFont: CGFloat = 13
         var lastToken = 0
+        var lastInsert = 0
         init(_ p: LiveTerminalView) { parent = p }
 
         func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
@@ -181,42 +258,64 @@ struct LiveTerminalView: NSViewRepresentable {
     func makeNSView(context: Context) -> TermHost {
         let t = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         t.processDelegate = context.coordinator
+        #if UITEST
+        t.bellStyle = .none
+        #endif
         context.coordinator.lastFont = fontSize
         context.coordinator.lastToken = engine.focusToken
         t.font = LiveTerminalView.terminalFont(fontSize)
         t.nativeBackgroundColor = NSColor(Theme.canvas)
         t.nativeForegroundColor = NSColor(Theme.text)
         let host = TermHost(terminal: t)
-        host.onTypedKey = onTypedKey
-        if takesKeyboard && !LiveTerminalView.selectedByKey { host.focusOnMount = true }
-        if engine.focusPending { host.focusOnMount = true; engine.focusPending = false }
+        host.passive = passive
+        host.onPassiveFocus = onPassiveFocus
+        if !passive && engine.focusPending { host.focusOnMount = true; engine.focusPending = false }
+        context.coordinator.lastInsert = engine.pendingInsert?.id ?? 0
         let binding = $focused
         host.onFocusChange = { f in
             DispatchQueue.main.async { if binding.wrappedValue != f { binding.wrappedValue = f } }
         }
         t.startProcess(executable: Shell.tadePath, args: args, environment: LiveTerminalView.environment())
+        if passive {
+            // Nothing to type into: hide the cursor (the viewer prints plain text and never shows it again).
+            t.caretColor = NSColor.clear
+            t.feed(text: "\u{1b}[?25l")
+        }
         return host
     }
 
     func updateNSView(_ v: TermHost, context: Context) {
         let c = context.coordinator
         c.parent = self
-        v.onTypedKey = onTypedKey
+        v.onPassiveFocus = onPassiveFocus
         if c.lastFont != fontSize {
             c.lastFont = fontSize
             v.terminal.font = LiveTerminalView.terminalFont(fontSize)
         }
-        if c.lastToken != engine.focusToken {
+        if !passive && c.lastToken != engine.focusToken {
             c.lastToken = engine.focusToken
             engine.focusPending = false
             DispatchQueue.main.async { v.focusTerminal() }
+        }
+        if let p = engine.pendingInsert, p.id != c.lastInsert {
+            c.lastInsert = p.id
+            if !passive && p.agent == agentName {
+                // A bracketed paste without Enter: the text lands in the input line and is not sent.
+                let clean: String = String(String.UnicodeScalarView(p.text.unicodeScalars.filter { (u: Unicode.Scalar) -> Bool in
+                    u == "\n" || u == "\t" || (u.value >= 0x20 && !(0x7F...0x9F).contains(u.value))
+                })).replacingOccurrences(of: "\n", with: "\r")
+                DispatchQueue.main.async {
+                    v.terminal.send(txt: "\u{1b}[200~" + clean + "\u{1b}[201~")
+                    v.focusTerminal()
+                }
+            }
         }
     }
 
     static func dismantleNSView(_ v: TermHost, coordinator: Coordinator) {
         coordinator.closing = true
         v.onFocusChange = nil
-        v.onTypedKey = nil
+        v.onPassiveFocus = nil
         defer { MemRelief.run() }
         v.terminal.process.terminate() // SIGTERM → tmux client exits → the grouped viewer session destroys itself
     }

@@ -57,7 +57,14 @@ type looseRow struct {
 	UpdatedAt  int64  `json:"updated_at"`
 	Risk       string `json:"risk"`
 	Self       bool   `json:"self,omitempty"`
+	Project    *bool  `json:"project,omitempty"` // as in `tade rc`; unset = not known (AC-ELSEWHERE)
 	rawHost    string // ssh destination ("" = this Mac)
+	// AC-ELSEWHERE
+	waitingFor, bridge, projectID, thread string
+	userNamed, canView                    bool
+	// AC-MOVED
+	title    string
+	autoName bool
 }
 
 const endedWindow = 24 * time.Hour
@@ -241,7 +248,15 @@ func buildLoose(host string, es []sessEntry, now time.Time, self map[int]bool) [
 			Ref: lbl + "/" + shortSID(sf.SessionID), Host: lbl, Pid: sf.Pid, SessionID: sf.SessionID, Cwd: sf.Cwd,
 			Name: sessName(sf), Status: sf.Status, Entrypoint: sf.Entrypoint, Alive: e.alive, UpdatedAt: sf.UpdatedAt,
 			Risk: looseRisk(host, e), Self: isLocalHost(host) && e.alive && self[sf.Pid], rawHost: host,
+			userNamed: sf.Name != "" && sf.NameSource == "user",
 		})
+		r := &rows[len(rows)-1]
+		if isBridgeID(sf.BridgeSessionID) {
+			r.bridge = sf.BridgeSessionID
+		}
+		if sf.Status == "waiting" {
+			r.waitingFor = stripControl(sf.WaitingFor)
+		}
 	}
 	sortLoose(rows)
 	return rows
@@ -302,13 +317,28 @@ func listLooseHost(host string) ([]looseRow, error) {
 		if len(es) > 0 {
 			self = selfAncestorsForList()
 		}
-		return buildLoose("", es, time.Now(), self), nil
+		rows := buildLoose("", es, time.Now(), self)
+		for i := range rows {
+			rows[i].applyMarks(loadMarks(rows[i].SessionID))
+		}
+		return rows, nil
 	}
-	out, err := runOn(host, remoteLooseScript)
+	out, err := runOn(host, remoteLooseScript+"; "+remoteStateScript)
 	if err != nil {
 		return nil, err
 	}
-	return buildLoose(host, parseLooseOutput(out), time.Now(), nil), nil
+	rows := buildLoose(host, parseLooseOutput(out), time.Now(), nil)
+	marks := parseRemoteMarks(out)
+	for i := range rows {
+		rows[i].applyMarks(marks[rows[i].SessionID])
+	}
+	return rows, nil
+}
+
+// applyMarks sets `project`, and whether there is a conversation to show.
+func (r *looseRow) applyMarks(marks string) {
+	r.Project = sessionProject(marks, r.Entrypoint == "claude-desktop")
+	r.canView = marks != "" && marks != "-"
 }
 
 // ---- watch / sidebar feed --------------------------------------------------------------------------
@@ -329,20 +359,39 @@ type looseFeed struct {
 	hosts map[string]hostRows
 	// remote rows of the same read, per host (same lifetime as hosts)
 	remote map[string][]remoteRow
+	facts  map[string]factEnt // this Mac's transcript starts, by session id
 	// screen titles by host and bridge id, kept while the session is listed
 	titles map[string]map[string]string
 	// transcript titles by session id ("" = read in full, none found); this Mac only
 	firsts map[string]string
+	// what the titles of this Mac's transcripts were read from, by session id (AC-MOVED)
+	headsMu sync.Mutex
+	heads   map[string]titleEnt
 }
 
 func (lf *looseFeed) fetch(host string, now time.Time) error {
-	rows, es, screen, marks, err := scanSessions(host)
+	sc, err := scanSessions(host)
 	if err != nil {
 		return err // keep the last good rows until looseKeep expires
 	}
-	remote := buildRemote(host, es)
-	applyState(remote, marks)
-	markCopies(host, es, remote)
+	reviveClosed(host, sc.es)
+	remote := buildRemote(host, sc.es)
+	applyState(remote, sc.marks)
+	markCopies(host, sc.es, remote)
+	rows := sc.loose
+	for i := range rows {
+		r := &rows[i]
+		m := sc.marks[r.SessionID]
+		r.applyMarks(m)
+		// `busy` can stay in the file after the turn has ended (AC-RCTERM "State words")
+		switch ended, open := reduceState(m); {
+		case r.Status != "busy" && r.Status != "idle" && r.Status != "shell":
+		case ended && open:
+			r.Status, r.waitingFor = "waiting", yourAnswer
+		case ended && r.Status == "busy":
+			r.Status = "shell"
+		}
+	}
 	lf.mu.Lock()
 	defer lf.mu.Unlock()
 	if lf.hosts == nil {
@@ -350,8 +399,13 @@ func (lf *looseFeed) fetch(host string, now time.Time) error {
 	}
 	if lf.remote == nil {
 		lf.remote, lf.titles, lf.firsts = map[string][]remoteRow{}, map[string]map[string]string{}, map[string]string{}
+		lf.facts = map[string]factEnt{}
 	}
-	lf.name(host, remote, screen)
+	lf.name(host, remote, sc.screen)
+	lf.nameProjects(host, remote, rows, sc.meta)
+	lf.mu.Unlock()
+	lf.describe(host, sc, remote, rows) // after the names are final; reading transcripts blocks nobody
+	lf.mu.Lock()
 	lf.hosts[host], lf.remote[host] = hostRows{rows, now}, remote
 	return nil
 }
@@ -387,6 +441,44 @@ func (lf *looseFeed) name(host string, remote []remoteRow, screen map[string]str
 	lf.titles[host] = kept
 	if isLocalHost(host) {
 		lf.firsts = firsts
+	}
+}
+
+// nameProjects gives a project's sessions their title, project and thread (AC-ELSEWHERE). A title from a
+// server's screen or a name the person gave stays. lf.mu is held.
+func (lf *looseFeed) nameProjects(host string, remote []remoteRow, loose []looseRow, meta map[string]projFacts) {
+	facts := func(sid string) projFacts {
+		if isLocalHost(host) {
+			return localFacts(lf.facts, sid)
+		}
+		return meta[sid]
+	}
+	for i := range remote {
+		r := &remote[i]
+		r.canView = isLocalHost(host) && transcriptPath(r.SessionID) != "" || !isLocalHost(host) && r.Project != nil
+		if r.Project == nil || !*r.Project {
+			continue
+		}
+		f := facts(r.SessionID)
+		if !f.project {
+			continue
+		}
+		r.projectID, r.thread = f.projectID, f.thread
+		if lf.titles[host][r.BridgeID] == "" && !r.userNamed {
+			r.Name = f.title(r.Cwd)
+		}
+	}
+	for i := range loose {
+		l := &loose[i]
+		if l.Project == nil || !*l.Project {
+			continue
+		}
+		if f := facts(l.SessionID); f.project {
+			l.projectID, l.thread = f.projectID, f.thread
+			if !l.userNamed {
+				l.Name = f.title(l.Cwd)
+			}
+		}
 	}
 }
 
@@ -666,6 +758,7 @@ func parseProcInfo(out string) (procInfo, error) {
 func remoteProcScript(pid int) string {
 	p := strconv.Itoa(pid)
 	return `command -v ps >/dev/null 2>&1 || exit 0; echo psok; if ps -p ` + p + ` >/dev/null 2>&1; then ` +
+		`case "$(ps -o stat= -p ` + p + ` 2>/dev/null)" in Z*) echo gone; exit 0;; esac; ` + // ended: see isZombie
 		`printf 'L|'; LC_ALL=C TZ=UTC ps -o lstart= -p ` + p + `; printf 'C|'; ps -o command= -p ` + p + `; else echo gone; fi; true`
 }
 
@@ -692,7 +785,7 @@ func procInfoOn(host string, pid int) (procInfo, error) {
 	if err != nil {
 		return procInfo{}, err
 	}
-	if cmd == "" {
+	if cmd == "" || isZombie(pid) {
 		return procInfo{gone: true}, nil
 	}
 	ls, err := ps("lstart")
@@ -783,6 +876,13 @@ func readSessionOn(host string, pid int) (sessEntry, error) {
 	return es[0], nil
 }
 
+// isZombie: the process has ended and only waits for its parent to collect it, so it holds no files and writes
+// nothing, though kill -0 still succeeds. When ps can not tell, it is not one.
+func isZombie(pid int) bool {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+}
+
 // aliveOn: (alive, nil), (false, nil) only when the pid is explicitly gone, else an error.
 // EPERM counts as alive.
 func aliveOn(host string, pid int) (bool, error) {
@@ -790,14 +890,20 @@ func aliveOn(host string, pid int) (bool, error) {
 		err := syscall.Kill(pid, 0)
 		switch err {
 		case nil, syscall.EPERM:
-			return true, nil
+			if isZombie(pid) {
+				return false, nil
+			}
+			return syscall.Kill(pid, 0) != syscall.ESRCH, nil // it may have been collected before ps looked
 		case syscall.ESRCH:
 			return false, nil
 		}
 		return false, err
 	}
 	p := strconv.Itoa(pid)
-	out, err := protRunOn(host, "kill -0 "+p+" 2>/dev/null && echo alive || { ps -p "+p+" >/dev/null 2>&1 && echo alive || echo gone; }")
+	out, err := protRunOn(host, "if kill -0 "+p+" 2>/dev/null || ps -p "+p+" >/dev/null 2>&1; then "+
+		`case "$(ps -o stat= -p `+p+` 2>/dev/null)" in Z*) echo gone;; `+
+		`"") if kill -0 `+p+` 2>/dev/null || ps -p `+p+` >/dev/null 2>&1; then echo alive; else echo gone; fi;; `+ // collected meanwhile?
+		`*) echo alive;; esac; else echo gone; fi`)
 	if err != nil {
 		return false, err
 	}
@@ -885,15 +991,29 @@ func stopOriginal(host string, sf sessFile, alive bool) (kept []string, err erro
 
 // startResumed starts `claude --resume …` as a normal tade-owned agent. Returns agent name and pane id.
 // A conversation that Tade started with --remote-control keeps it (AC-ONEROW).
+// moved=true (it has a Claude app entry, AC-MOVED): it starts with a Remote Control name of its own.
 // With fresh=true (the conversation has no transcript yet) it starts a new `claude <kept flags>` instead.
-func startResumed(cfg Config, host string, sf sessFile, kept []string, fresh bool) (string, string, error) {
+func startResumed(cfg Config, host string, sf sessFile, kept []string, fresh bool, moved ...bool) (string, string, error) {
 	if name, ok := phoneRecord(sf.SessionID); ok && !fresh && !hasRemoteControl(kept) {
 		kept = append(kept[:len(kept):len(kept)], "--remote-control", name)
 	}
-	argv := resumeArgv(sf.SessionID, kept)
-	if fresh {
-		argv = append([]string{"claude"}, kept...)
+	named := len(moved) > 0 && moved[0] && !fresh
+	// command is the command line in the session called name, and the Remote Control name it is recorded under
+	command := func(name string) ([]string, string) {
+		if fresh {
+			return append([]string{"claude"}, kept...), name
+		}
+		if !named {
+			return resumeArgv(sf.SessionID, kept), name
+		}
+		n := movedName(name)
+		if name == movedMark {
+			n = movedMark
+		}
+		n = phoneName(sf.SessionID, n)
+		return resumeArgv(sf.SessionID, withPhoneName(kept, n)), n
 	}
+	phone := named || hasRemoteControl(kept)
 	base := cleanName(sf.Name)
 	if base == "" {
 		base = defaultSessionName("claude", sf.Cwd)
@@ -902,7 +1022,7 @@ func startResumed(cfg Config, host string, sf sessFile, kept []string, fresh boo
 		if err := ensureServer(cfg, cwd()); err != nil {
 			return "", "", err
 		}
-		o := SpawnOpts{Kind: "claude", Dir: sf.Cwd, Project: gitRoot(sf.Cwd), Mode: "interactive", Argv: argv}
+		o := SpawnOpts{Kind: "claude", Dir: sf.Cwd, Project: gitRoot(sf.Cwd), Mode: "interactive"}
 		if !fresh {
 			o.Sid = sf.SessionID
 		}
@@ -916,12 +1036,15 @@ func startResumed(cfg Config, host string, sf sessFile, kept []string, fresh boo
 			o.Name = uniqueName(base)
 		}
 		name := o.Name
+		argv, rc := command(name)
+		o.Argv = argv
 		id, err := spawn(o)
 		if err != nil {
 			return "", "", err
 		}
-		if !fresh && hasRemoteControl(kept) {
-			recordPhone(sf.SessionID, name)
+		forgetClosed("", sf.SessionID)
+		if !fresh && phone {
+			recordPhone(sf.SessionID, rc)
 		}
 		autosaveSession()
 		return name, id, nil
@@ -932,6 +1055,7 @@ func startResumed(cfg Config, host string, sf sessFile, kept []string, fresh boo
 	}
 	session, id := "", ""
 	if sid != "" {
+		argv, _ := command(movedMark)
 		out, err := runOnErr(host, remoteReuseScript(sf.Cwd, sid, shellJoin(argv)))
 		if err != nil {
 			return "", "", err
@@ -941,14 +1065,17 @@ func startResumed(cfg Config, host string, sf sessFile, kept []string, fresh boo
 	if session == "" {
 		out, _ := runOn(host, remoteSessionsScript)
 		session = uniqueIn(base, strings.Split(out, "\n"))
+		argv, _ := command(session)
 		var err error
 		if id, err = runOnErr(host, remoteNewScript(sf.Cwd, session, shellJoin(argv), sid)); err != nil {
 			return "", "", err
 		}
 	}
+	forgetClosed(host, sf.SessionID)
 	rememberDir(host, sf.Cwd)
-	if !fresh && hasRemoteControl(kept) {
-		recordPhone(sf.SessionID, session)
+	if !fresh && phone {
+		_, rc := command(session)
+		recordPhone(sf.SessionID, rc)
 	}
 	return hostLabel(host) + "/" + session, strings.TrimSpace(id), nil
 }
@@ -1014,6 +1141,15 @@ func runProtect(cfg Config, target, hostFlag string, yes bool, w io.Writer) (res
 		return protectResult{Code: 1}, err
 	}
 	sf := e.sf
+	if sf.Entrypoint == "claude-desktop" {
+		if rows, err := listLooseHost(host); err == nil {
+			for _, r := range rows {
+				if r.SessionID == sf.SessionID && r.Project != nil && *r.Project {
+					return protectResult{Code: 1}, fmt.Errorf("a Claude project runs this one; nothing changed (`tade takeover %s --project` does it anyway)", r.Ref)
+				}
+			}
+		}
+	}
 	hasTr, err := hasTranscriptOn(host, sf.SessionID)
 	if err != nil {
 		return protectResult{Code: 1}, fmt.Errorf("could not check the conversation on %s: %v; nothing changed", hostLabel(host), err)
@@ -1036,9 +1172,13 @@ func runProtect(cfg Config, target, hostFlag string, yes bool, w io.Writer) (res
 		fmt.Fprintln(w, "re-run with --yes to continue")
 		return protectResult{Code: 2}, nil
 	}
+	base := protectBase(host, sf)
 	kept, err := stopOriginal(host, sf, e.alive)
 	if err != nil {
 		return protectResult{Code: 1}, err
+	}
+	if base != "" {
+		sf.Name = base
 	}
 	name, id, err := startResumed(cfg, host, sf, kept, !hasTr)
 	if err != nil {

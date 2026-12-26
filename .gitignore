@@ -10,3 +10,4 @@ mac/.build/
 web_token
 budget.json
 dist/
+mac/uitest/out/
