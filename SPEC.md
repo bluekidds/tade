@@ -37,7 +37,7 @@ credential only to the AIs it is meant for.
 | AC9 | `--worktree` gives an agent its own git worktree + branch, removed on kill | `AC9_*` |
 | AC10 | Sidebar shows Claude-app sections (New, Search, Projects, Inbox, Pinned, per-project groups) | `AC10_*` |
 | AC11 | Keyboard: `n` creates an agent from the sidebar; j/k moves the live preview | `AC11_*` |
-| AC12 | Link tmux sessions tade did not start — every tmux socket on this Mac and on SSH hosts: discovered (AI CLIs only unless `--all`), listed in `agents`, grouped per machine in the sidebar, reachable by `send` and `ask` (screen diff, no cooperation needed), opened in the stage, and never killed by tade | `AC12_*` |
+| AC12 | Link tmux sessions tade did not start — every tmux socket on this Mac and on SSH hosts: discovered (AI CLIs only unless `--all`), listed in `agents`, grouped per machine in the sidebar, reachable by `send` and `ask` (screen diff, no cooperation needed), opened in the stage, and never killed by tade unless the person asks and confirms (AC-LINKSTOP) | `AC12_*` |
 
 ## UI design pass ("Developer Tool / IDE" palette)
 Design system query "developer tool terminal multi-agent dashboard dark" → Developer Tool / IDE palette
@@ -84,7 +84,7 @@ Design system query "developer tool terminal multi-agent dashboard dark" → Dev
 | AC28 | Stable claude cost (2026-12-19): (1) every complete official cost (footer or stdin_ctx.json) is remembered per session in ctxcache (`official`: value, since-start transcript cost at that moment, process start); when the footer is later cut, cost = remembered + transcript growth since → "claude+" (not partial); dropped when the process start differs; (2) `--json` costs are rounded to cents (output only); (3) codex rollout reads in the host script ignore oversized lines containing the words token_count/turn_context, so a context-only run cannot print megabytes | `TestRememberCostBridgesTruncatedFooter`, `TestCtxJSONCostRoundedToCents`, `TestCtxScriptBoundsCodexLines` |
 | AC28 | Retest fixes (2026-12-19): (1) when an official cost wins (statusline `$`, rule 2) `cost_partial`/`cost_note` from the transcript path are cleared (`$42.48`, not `$42.48+`), `ctx` footnote states "since resume only" and "model without a price" separately (rule 4 notes both); (2) the claude part of the host script is process-lean: ONE `ps` (+ one `ps etime` only for cost scans) and ONE awk resolve every claude pane's descendants / sessionId / start time / ISO start (no per-pane `ps`, `date`, `sed`, `tr`), `~/.claude.json` is pre-filtered with grep before awk, `stdin_ctx.json` read with one awk, costscan merges its two awks and drops `tr`/`basename`/`od`/`cut`, context reads `tail -c 262144` first (1 MB only when no usage line is in it); warm script on the 8-pane fixture: 176 → 45 process spawns; (3) `tade agents` persists each pane's last transcript read in `ctxcache.json` (`panes`, 24 h) and never runs the host script while every pane of the host has an entry younger than 30 s; when it must read, it runs the context-only variant (`CTXONLY=1`: no cost scan, no `~/.claude.json`, no stdin_ctx) and keeps the cost of the earlier full read | `TestOfficialCostClearsTranscriptCaveats`, `TestCtxFootnoteSeparatesReasons`, `TestAgentsUsesFreshPaneCache`, `TestCtxOnlyScriptSkipsCost`, `TestFixtureBench` (env-gated profiler), all `TestCtx*`/`TestCost*` end-to-end script tests |
 | AC24 | Native terminal in the Mac app: `tade type <a> --raw -- "text"` types literal text with no Enter (multi-line is bracketed-pasted; works for linked panes); the app's screen is a focusable view (click to focus, focus ring + "Typing into …" strip, amber for linked sessions, Esc twice / ⌘. leaves), keys map to `tade key`, IME commits go to `type --raw`, printable text coalesces within 25 ms on one ordered queue, screen refreshes at once and every 150 ms for 2 s after input; the Type/Message bar is gone, Message is ⌘⇧M | `AC10`-style accept step `type --raw` in `accept_test.go` (Swift side: manual) |
-| AC39 | Real terminal (2026-12-20): `tade term [--print] <agent>` resolves the agent (tade-owned, linked local, linked remote) and `exec`s a real tmux client on the calling PTY through a throwaway GROUPED session (`new-session -s _tadeterm_<pid> -t <session-id> ; set-option destroy-unattached on ; set-option status off ; select-window -t <window-id> ; select-pane -t <pane-id>`), so selecting the agent's window never changes what other clients look at and the viewer session disappears on detach; the target session is never killed or renamed. Socket: `-L $TADE_SOCKET` (default `tade`) for tade agents, `-S <sock>` for linked local panes; linked remote panes run `ssh -tt` with the same `ControlMaster/ControlPath/ControlPersist` options as `runOn`, remote command = PATH fix + `LANG/LC_ALL=en_US.UTF-8` + `exec tmux -u -S <sock> …` with every argument shell-quoted. `--print` prints the argv instead of exec. An agent on the `_ui` stage window is attached the same way (its sidebar pane is visible too — edge case). Mac app: the detail pane is a SwiftTerm `LocalProcessTerminalView` running `tade term <agent>` (SF Mono 13, theme colours, keys/IME/paste/mouse/resize straight to the PTY, Esc goes to the agent, ⌘-shortcuts reach the app menu, ⌘. leaves, click focuses); one live terminal at a time (selection change terminates the old process); no `capture` polling for the selected agent (Wall tiles/previews unchanged); process exit shows a Disconnected overlay with Reconnect; linked sessions keep the amber ring. The InputPipe/NSTextView terminal is removed. | `TestTermArgvTadeOwned`, `TestTermArgvTadeSocketEnv`, `TestTermArgvLinkedLocal`, `TestTermArgvLinkedRemote`, `TestTermNoSuchAgent` (Swift side: manual) |
+| AC39 | Real terminal (2026-12-20): `tade term [--print] <agent>` resolves the agent (tade-owned, linked local, linked remote) and `exec`s a real tmux client on the calling PTY through a throwaway GROUPED session (`has-session -t <session-id> ; new-session -s _tadeterm_<pid> -t <session-id> ; set-option destroy-unattached on ; set-option status off ; select-window -t <window-id> ; select-pane -t <pane-id>`), so selecting the agent's window never changes what other clients look at and the viewer session disappears on detach; the target session is never killed or renamed. Socket: `-L $TADE_SOCKET` (default `tade`) for tade agents, `-S <sock>` for linked local panes; linked remote panes run `ssh -tt` with the same `ControlMaster/ControlPath/ControlPersist` options as `runOn`, remote command = PATH fix + `LANG/LC_ALL=en_US.UTF-8` + `exec tmux -u -S <sock> …` with every argument shell-quoted. `--print` prints the argv instead of exec. It never shows a blank shell (2026-12-24): the session is one that holds the pane and is not another viewer (a viewer only when nothing else holds it), and when that session is gone by the time of the attach, `has-session` ends the command with an error and no session is made (`TestTermLocateSkipsViewers`, `TestTermAttachNeverStartsAShell`). An agent on the `_ui` stage window is attached the same way (its sidebar pane is visible too — edge case). Mac app: the detail pane is a SwiftTerm `LocalProcessTerminalView` running `tade term <agent>` (SF Mono 13, theme colours, keys/IME/paste/mouse/resize straight to the PTY, Esc goes to the agent, ⌘-shortcuts reach the app menu, ⌘. leaves, click focuses); one live terminal at a time (selection change terminates the old process); no `capture` polling for the selected agent (Wall tiles/previews unchanged); process exit shows a Disconnected overlay with Reconnect; linked sessions keep the amber ring. The InputPipe/NSTextView terminal is removed. | `TestTermArgvTadeOwned`, `TestTermArgvTadeSocketEnv`, `TestTermArgvLinkedLocal`, `TestTermArgvLinkedRemote`, `TestTermNoSuchAgent` (Swift side: manual) |
 
 ### v2 implementation notes (Sonnet)
 - `alerts --once`: baseline poll, then exit 0 after the first poll that fires an alert (exit 1 after `--timeout` seconds, default 60). A state must be seen on 2 consecutive polls before it fires (debounce).
@@ -427,7 +427,7 @@ Requirement (2026-12-24): new Claude agents are on the phone and claude.ai by de
 - The Mac app has a Settings window (⌘,) with one switch: "New Claude agents are also on my phone and claude.ai", on at first (the existing key `newAgentPhoneOn`, so an earlier choice stays). A line below says: "Agents that already run do not change. You can still choose per agent in the New agent sheet."
 - The New agent sheet starts with that setting each time it opens. A change in the sheet counts for that one agent and does not change the setting.
 - The command line does not change: `tade new claude` is off, `--phone` turns it on. No new key in `~/.tade/config.json`.
-- The start page ("Select an agent") counted only agents, while the sidebar showed a waiting "From Claude" conversation. When such conversations wait, it adds " · N waiting under From Claude". ⌘J still goes through agents only.
+- The start page ("Select an agent") counted only agents, while the sidebar showed a waiting "From Claude" conversation. When such conversations wait, it adds " · N waiting under Elsewhere / Claude projects" (AC-ELSEWHERE). ⌘J still goes through agents only.
 - README: starting a conversation in Tade and continuing it on the phone comes before moving one; the first section on it is near the top. "Known limits" explains why a moved conversation gets a new entry, that nothing can archive the old one for the person, and that Claude's docs give no way to join a running session from a terminal. It does not claim that this is closed for every account.
 
 Tests: `phone_test.go` checks the Swift source (the switch, its key and default, the sheet's own copy that never writes the setting, the count of waiting conversations) and the README parts. The Mac app is compiled by CI.
@@ -444,6 +444,187 @@ Problem (2026-12-24): macOS reported about 2 GB written to disk in about 5 hours
 - No other file is written by a tade that only watches: `tade watch` with nothing changing writes nothing but the small file's time.
 
 Tests: `disk_test.go` counts bytes and writes with made-up transcripts: many reads with no change; a cost that changes on every poll; growth in a transcript (sums right after a simulated kill and reload); the old one-file format; a one-shot `tade ctx` saves at its end; `tade agents` never writes the big file.
+
+## AC-LINKSTOP — connections are named as such, and agents tade did not start can be stopped or hidden
+
+Requirement (2026-12-24): a `claude remote-control` server on another machine was listed as an idle agent. It looked like a dead conversation, and there was no way to stop it or to get it out of the list.
+
+### A connection is not a conversation
+- A listed agent whose process is a `claude remote-control` server (`ctx.source` = `remote-control`, as today) gets `server: true` and `children: N` in `tade agents --json` and `tade watch`. N counts the live "From Claude" sessions whose server pane is this pane on this host (host, socket and pane id, not the name). `children` is absent when the sessions of that host could not be read; it is never guessed as 0.
+- Instead of "Idle", the state words are "Connection · 2 conversations", "Connection · no conversations" or, when unknown, "Connection". Same in the sidebar of the terminal UI (short: "link 2"). Its icon is an antenna, not the idle circle; no context bar, no cost.
+- Opening it in the Mac app shows one line under the header: "This lets your phone and Claude projects start conversations on <host>. The conversations are listed under Elsewhere and Claude projects."
+- It never counts as working or as needing you.
+- A linked claude agent is listed only after its first context read has finished, so a connection is one from the first snapshot it appears in.
+- With `TADE_TMUX_DIR` set, only that directory is searched for sessions on this machine (a test instance never lists the person's own).
+
+### Stop
+- Plain `tade kill <ref>` still refuses a session tade did not start; the message names the way. `tade kill --linked <ref>` prints what would stop and does nothing; with `--yes` it does it. Never more than one agent per call with `--linked`.
+- What stops: only the agent's own process in that pane, with SIGTERM, after checking that pid, start time and pane still belong together (the checks of `tade protect`), locally or over ssh. The terminal window and its shell stay; a window that ran only the agent closes by itself. No SIGKILL, no `kill-session`, no `kill-pane`. It waits at most 10 s for the process to end; when it still runs, it says so and exits with an error.
+- Not possible (says why): the agent process can not be told apart from others in the pane; the process belongs to another user.
+- Text of the question, in the Mac app and printed by the command:
+  - connection: "Stop the connection "<name>" on <host>? N conversations running through it stop too: <names>. Your phone and Claude projects can not start new ones there until `claude remote-control` runs again." With unknown N: "Conversations running through it stop too."
+  - claude: "Stop "<name>" on <host>? tade did not start it. Current work is interrupted. The conversation is saved; you can continue it from Past conversations."
+  - others: "Stop "<name>" on <host>? tade did not start it. Current work is interrupted, and tade can not say whether <kind> can continue it later."
+- Mac app: "Stop…" in the row's menu and in the header, for these agents too. Cancel is the default. The numbers and names come from the moment the question opens.
+
+### Hide
+- "Hide from list" in the row's menu, `tade hide <ref>`; nothing is stopped or changed. Only for agents tade did not start.
+- Kept in `~/.tade/hidden.json` (0600) by host, socket, pane id and the pid of the pane's first process, so a new agent in another window is never hidden by accident. An entry whose pane is gone is dropped, but only after its host was read successfully.
+- Hidden agents are left out of the list, the counts, "needs you", ⌘J, the wall and notifications. `tade agents --json` and `tade watch` keep them with `hidden: true`; the table of `tade agents` leaves them out and ends with "N hidden (tade hide --list)".
+- At the end of the sidebar: "N hidden", a click opens the names with "Show" each. `tade unhide <ref>` or `--all`; `tade hide --list`.
+
+### Terminal UI
+- `x` on such an agent asks: "<name> was not started by tade: v close viewer · h hide · s stop". Enter means v, as before. s asks the question above, y/N.
+
+### Tests
+- `linkstop_test.go`, with fake agents on a second throwaway tmux socket: refusal without `--linked`; nothing happens without `--yes`; only the agent process ends and the shell and the session stay; a process that ignores SIGTERM is left alone and reported; changed pid refused; the remote path through a fake ssh. `server` and `children` with two servers of the same name on one host; unknown children. Hide, unhide, new pid in the same pane, unreachable host keeps entries, no alert for hidden ones. Swift source checks: texts, Cancel default, hidden rows not counted.
+- Manual on a Mac: compile (CI); stop and hide a throwaway agent.
+
+## AC-ELSEWHERE — a row you open is a row you can type in
+
+Requirement (2026-12-24, after using AC-ONEROW): rows in "From Claude" looked typeable (cursor, focus ring) and swallowed every key; sessions a project runs stood among the ones the person can use; their titles were old quoted messages; three sections meant almost the same. Design approved by the owner on a mock-up. This replaces the sections "Not protected", "In Claude desktop" and "From Claude", and the read-only line and the "Move to Tade" window of AC-ONEROW. The engine rules there stay.
+
+### Sidebar order
+"Needs you", "Pinned", "Agents" (hosts and projects as before), then:
+1. **Elsewhere (N)**, open by default: every live Claude conversation outside tade that can be continued here: started in the Claude app or on claude.ai, hosted by the Claude desktop app, or running in a terminal window. Other AIs come later (see "Other AIs"). One conversation is one row, with the AI's small icon and kind word. Second line: where it runs ("Claude app", "Claude desktop", "Terminal window"), the host, and the state word when it works or waits. A terminal window that can lose its session says so in amber: "stops if SSH drops", "stops if the window closes". No buttons in the row. The session that runs tade itself is not listed. One that ended in the last 24 h shows "Ended" and can be continued as well.
+2. **Claude projects · view only (N)**, closed by default: conversations a Claude project runs, also those hosted by the desktop app. While it is not known whether a project runs one, it stays here.
+3. **Connections (N)**, closed by default: the `claude remote-control` servers of AC-LINKSTOP. They leave "Agents" and the count of agents. Second line: "mini · 2 conversations".
+4. **Hidden (N)**, closed by default.
+
+Empty groups are not shown. Search and the status filter work on all of them. When a closed group holds a conversation that waits for the person, its header says so ("1 waiting").
+
+### Opening a conversation from Elsewhere
+- When it can not be shown yet (`can_view` false): one line that says so; the field below still works.
+- The conversation (`tade follow`) without a cursor, without a focus ring, never holding the keyboard. It can be scrolled and its text selected.
+- Below it a real text field with the look of an input box, placeholder "Type to continue here…". It has the keyboard as soon as the row is opened by a click (arrow keys in the sidebar stay there, Return moves to the field). A native field, so that input methods for Chinese work. A key typed while the conversation has the pointer goes to the field too.
+- As soon as it holds text, the question opens in place, no window: "Continue this conversation in Tade?" and one line: for the Claude app or desktop "All history comes along. The Claude app gets a new entry; archive the old one there."; for a terminal window "All history comes along. The copy in the other window stops."; for an ended one "All history comes along." Buttons "Continue here" (Return) and "Cancel" (Esc, keeps the text). While an input method composes, Return belongs to it.
+- It works right now: the line adds "Its current work is interrupted." in amber, and Return does nothing; the button has to be clicked.
+- "Continue here" runs `tade takeover` or, for a terminal window or an ended one, `tade protect`. The field shows progress and keeps the text. When the new agent takes input, the text is put into its input line without being sent, the agent is selected and has the keyboard. If it does not take input yet or asks something first, nothing is typed: the text stays under the header of the new agent with "Copy" and "Insert". A failure shows its reason above the field and the text stays.
+- The reminder "Last step: archive the old entry…" of AC-ONEROW stays, only when there is an old entry.
+- The text of the terminal, here and for an agent, has an inset of 12 pt left and right and 8 pt above and below in the terminal's background colour; columns and rows follow the smaller size, the focus ring goes around the inset, and a click in the inset does what a click on the text does.
+- No scroller strip stands beside the text while there is nothing to scroll; the wheel scrolls back without it.
+- While an input method composes, the button reads "Continue here" without "⏎".
+- One that needs you reads "1 needs you", more (and none) "need you".
+- A title cut short in a header shows in full as a tooltip.
+
+### Opening one a project runs
+- No cursor, no focus ring, a chip "View only". At the bottom a bar: "A Claude project runs this one, so you can only read it here." / "To answer, open it in the project." and the button "Open in project". Typing makes the bar flash once (with Reduce Motion: a border instead) and VoiceOver reads it.
+- The button opens the project thread when the transcript names it (engine fields `project_id`, `thread_id`, only of the shapes `chan_…` and `cmsg_…`; the link is built by tade as `https://claude.ai/code/project/<id>?thread=<id>`), else the conversation itself.
+
+### Actions (row menu and "…" in the header)
+- Elsewhere: "Continue in Tade" (puts the keyboard into the field and opens the question), "Show its window" for a terminal window on this Mac, "Open in browser" when it has a link, "Hide from list", "Stop…".
+- Claude projects: "Open in project", "Hide from list". No stop.
+- Connections and linked agents: as in AC-LINKSTOP.
+- `tade hide`, `tade unhide` and `tade kill --linked` take the refs of `tade rc` and `tade loose` too. Such a hidden entry is kept by host and session id, so it stays hidden when the process restarts. `tade kill --linked` refuses a session a project runs, or when that is unknown.
+
+### Engine
+- `tade loose` rows get `project`, as `tade rc` rows. `tade takeover` also takes a desktop-hosted session without a Claude app entry; it adds `--remote-control` only when the session had an entry. Same checks, SIGTERM only.
+- **Title of a project's session.** A transcript line with `projectsSession: true` marks one. The title is the first sentence (at most 80 characters) of the `<note>` in its first `<relay …>` message; without a note, the first `<message … from="human">` of the wake; without both, "Task in <folder>". Never a `<cited>` text, and never the wake's message when there is a note: it is older and only quoted. A title on the screen of a `claude remote-control` server still comes first.
+- **Its project and thread.** `project_id` = the id of `<project id="chan_…">`. `thread_id` = the field `hearthRelayThreadTs` of the relay line, else the first link `https://claude.ai/code/project/<the same project id>?thread=cmsg_…` in the first 512 KiB, else empty (then the link has no `?thread=`). The id of a `<message>` is not a thread.
+
+#### One list
+`tade watch` (field `elsewhere`) and `tade elsewhere --json` give one merged list; the Mac app no longer merges `loose` and `remote` itself (both stay in the output). Fields: `ref`, `kind`, `place` (`app`, `desktop`, `window`, `ended`), `host`, `name`, `cwd`, `status`, `waiting_for`, `working` (bool), `risk` (`ssh`, `window` or empty), `project` (absent = unknown), `project_url`, `url`, `session_id`, `can_view` (tade can show the conversation), `can_focus` (its window can be brought to the front), `old_entry` (the Claude app has an entry that has to be archived), `copy_of`, `hidden`. A row that can not be continued carries `why`.
+
+`tade continue <ref> [--draft TEXT] [--yes] [--json]` continues any of them: it uses takeover or protect, through the provider of its AI. Without `--yes` it prints the question and changes nothing. With `--json` it answers `{"name","ready","drafted","note"}`; `--draft` puts the text into the new agent's input line, without sending it, only when the agent takes input and asks nothing. `takeover` and `protect` keep working.
+
+### Other AIs (codex, grok, agy, muse)
+Put off by the owner until after the first public release. What stays now is the place for them:
+- **One provider per AI** (`provider.go`): a small interface with the four jobs "find its conversations outside tade", "say what is asked before continuing", "continue one here" and "resume after a restore". Claude is the first provider; the merged list, `tade elsewhere`, `tade continue`, stop, hide and restore go through it and hold no Claude-only branches of their own. `codex`, `grok`, `agy` and `muse` are registered as not supported yet, with one sentence that says so.
+- Such an AI is not listed under Elsewhere, so no row and no button exists that does nothing. `tade elsewhere` ends with "Not supported yet: codex, grok, agy, muse (see ROADMAP.md)."; `--json` has no such rows.
+- In tade and in linked sessions these AIs work as before. `tade restore` starts them fresh and says so on stderr: "<name>: tade can not resume <kind> yet, started a new conversation".
+- `ROADMAP.md` lists what works per AI, each vendor's own command for continuing, and that these were read in the documentation and in `--help`, not tried.
+
+### Tests
+- `elsewhere_test.go`: the merged list; a made-up provider is listed, continued and restored without a change elsewhere; the unsupported ones are never listed and `tade elsewhere` and restore say so; drafts are never sent; titles; project and thread ids (made-up shapes, wrong shapes ignored); `project` on loose rows; takeover of a desktop session without an entry; hide by session id across a restart; refusals. Swift source checks: the three old section titles are gone; the follow terminal never takes the keyboard; no modal window for continuing; the texts above; Return is ignored for a working one and during composition.
+- By hand on a Mac before it is offered for install, in a second instance of the app with its own home and socket, never the owner's: every row of every group opened and typed into, with a picture of that window only.
+- `sh mac/uitest/inproc/run.sh <work folder> [built tade]` drives the app from inside (a `-DUITEST` build only, no Accessibility or Screen Recording permission, made-up data, fake `claude`) and checks, besides the above: opening one conversation after another and clicking the selected row again give its field the keyboard; the field's border is blue only while it has the keyboard; the arrow keys pass an agent that is listed twice; a shown question or view-only bar never makes the window content taller than the window; the header chips stay on one line at 720 pt.
+
+## AC-MOVED — a moved conversation can not be mixed up with its old entry
+
+Requirement (2026-12-25, first day of AC-ELSEWHERE): the owner moved a conversation, the agent was then cleared with `/clear`, the old entry was opened in the Claude app, and the new entry was archived there in place of the old one, because both looked alike. The conversation seemed lost, although nothing was.
+
+- **A name of its own.** A conversation moved with a Claude app entry starts with `--remote-control Tade-<agent name>` (at most 64 characters, the form `keepFlags` accepts), so its new entry is told apart from the old one. A name it already had from Tade is kept. The name is recorded as for every phone conversation, so restore uses it again.
+- **The last step names both.** "Last step: in the Claude app, archive "<old name>". Keep "Tade-<agent name>", that is this one." For a move done by an older version, without a name, the old text stays.
+- **Opened again.** While an Elsewhere row has `copy_of` = this agent, a line under the agent's header says in amber: "The old entry was opened again in the Claude app, so this conversation runs twice. Keep typing here and archive the old one." with "Show it" (the old entry's link, when there is one). The agent's row says "runs twice" in amber in its second line. Both go away by themselves when the copy ends. Nothing is stopped by tade.
+- **Cleared.** `agents --json` and `watch` give a claude agent's current conversation as `session_id` when it is known from its session file; absent when not, never guessed from the folder. When a moved agent holds another conversation than the one that was moved, a line under its header says: "This agent has started a new conversation. The earlier one, "<old name>", is not lost." with "Show it" and "Dismiss". "Show it" selects its row in Elsewhere, or opens Past conversations searching for it when there is no such row. Dismissed for that agent it stays away, also after a restart.
+- At most one of the three lines shows: opened again, then cleared, then the last step.
+- **Narrow window.** Chips in an agent's header never wrap. The narrow header leaves out the kind chip and, if it still does not fit, the computer chip, so the name keeps the room.
+- Reading `session_id` starts no extra process on any host and keeps AC2 and AC-DISK.
+
+### Rows that can be recognised
+The owner could not find either conversation, although both were in the sidebar: the moved agent stood in a closed folder under the machine-made name "<computer>-refactored-valley" with its title in small print, and the old one was cut to "<computer>-…", like its neighbour.
+- **Machine-made names.** `claude remote-control` names a conversation "<computer name>-<word>-<word>" when the person gives none. The engine marks such a name (`auto_name: true` on elsewhere rows) when it has exactly that form for the computer that runs it. A name in doubt is not marked.
+- **Titles.** Elsewhere rows carry `title`, the conversation's own title found as in Past conversations (a title set by the person or by Claude, else the first message). With `auto_name` and a title, the title is the row's large text, in the header and in the reminder too; otherwise the name stays. A project's session keeps its title rule of AC-ELSEWHERE. A tooltip holds the full text, the name and the folder. Reading titles starts no extra process and no extra ssh call.
+- **Search** in the sidebar matches title, name, folder and host for elsewhere rows and agents. Its field reads "Search title, name, folder, host"; ⌘F (menu "Find in Sidebar") puts the keyboard into it, also from the terminal. A refresh does not disturb an input method composing in it.
+- **Two rows with the same large text** in one group show their folder in the second line.
+- **The agent's name after a move** of a conversation with a machine-made name: the title if it gives a usable agent name (at least 3 letters or digits after cleaning, at most 40 characters, cut at a word), else the folder's name; a title with any letter outside ASCII (e.g. Chinese) is not used, the folder's name is; made unique as before. The agent's own title still shows below it.
+- **The moved agent is visible.** When an agent is selected by a move (or by "Show it", ⌘J, a notification), its closed computer or folder group opens and the list scrolls to its row. A search or status filter that hides it is cleared.
+
+### Tests
+- `moved_test.go`: the argv of a move with and without an entry, long and CJK names, a name kept by restore; `session_id` present, absent, changed after a clear, two agents in one folder. Swift source checks: the texts, the order, only `https://claude.ai/code/` links.
+- In-app driver: the line after a move, "runs twice" with a second copy, the line after a clear and its "Show it".
+- Rows that can be recognised: `moved_test.go` (the made-up name's form, titles of this Mac and of a host under sh, bash and zsh, the agent name after a move, Swift source checks); in-app driver: titles shown, found by title, after the move the closed folder is open and the row is on screen.
+
+## AC-CLOSE — Close puts a conversation away, Delete throws it out
+
+Requirement (2026-12-25): "Stop" said nothing to the owner, the row's actions felt clumsy, and there was no way to delete. Design approved by the owner on a mock-up. It replaces the words "Stop", "Stop agent" and "Hide from list" of AC-LINKSTOP and AC-ELSEWHERE; the safety checks there stay (own process only, pid and start time checked, SIGTERM, never a session a project runs, never the session that runs tade).
+
+### Words, the same for every row
+| Row | Actions | What happens |
+|---|---|---|
+| agent tade started | Close, Delete conversation… | the agent ends, the row goes |
+| agent tade did not start (linked) | Close, Delete conversation… | Close asks first, because the copy in the other window ends |
+| Elsewhere | Close, Delete conversation… | the same; an ended one is put away without a question |
+| Claude projects · view only | Remove from list | it keeps running; "Hidden" brings it back |
+| Connections | Disconnect… | asks first, naming the conversations that end with it |
+| codex, grok, agy, muse and other kinds | Close | asks first: "tade can not reopen this conversation yet." No Delete |
+
+These words stand in the row menu, the header's "…" menu and toolbar, the menu bar, the terminal UI's texts, help and notifications. "Stop" stays only where a running turn is meant (Interrupt).
+
+### Close
+- On a row the pointer is over, or the selected one, "✕" stands at the right (at least 24 × 24 pt, help "Close", VoiceOver "Close <name>"). It takes the place of the state word or kind; the row does not change its height and "Yes"/"No" of a waiting agent stay usable. Not on view-only rows and connections. ⌘⌫ closes the selected row only while the sidebar has the keyboard, never while typing in a terminal or a field.
+- An agent tade started that is idle or has ended closes at once. It asks when it works ("“<name>” is working. Close it anyway?"), waits for an answer ("“<name>” is waiting for you. Close it anyway?"), when its state is not known, and when it has its own worktree with changes ("… Its folder with uncommitted changes stays: <path>."). Buttons "Cancel" (default) and "Close".
+- After it: "Closed “<name>”. It is in Past conversations." for 10 seconds, with "Undo" when a claude agent tade started was closed, its conversation is saved and its folder is still there. Undo opens the same conversation again under the same name and selects it; `--remote-control` is kept as in AC-ONEROW. When nothing had been said yet: "Closed “<name>”. Nothing had been said in it.", no Undo.
+- A closed conversation is gone from the sidebar, also from the "Ended" ones of Elsewhere, and is in Past conversations. It comes back to Elsewhere only when a process runs it again.
+- When the selected row is closed, the start page shows; no other agent is opened or gets the keyboard.
+
+### Delete
+- "Delete conversation…" in the row menu, the header's "…" menu and in Past conversations. Always asks, in a window with "Cancel" as default: "Delete the conversation “<title>”?" / "The agent closes and the conversation moves to the Trash on <host>." `<title>` is the name the clicked row shows; from Past conversations, and without a row, it is the title that list shows. "The agent closes…" is said of an agent tade started; for a running linked or Elsewhere row it is "It closes where it is open now and moves to the Trash on <host>." With nothing running it is "The conversation moves to the Trash on <host>." With an entry in the Claude app: "Its entry in the Claude app stays; delete that one there." Button "Move to Trash".
+- It closes first and waits until the process is gone (at most 10 s; when it still runs, nothing is moved and it says so). Then every file of that conversation (`<session id>.jsonl` and the folder `<session id>/` beside it, in each project folder that has them) moves into one new folder "Claude conversation <first 8 of the id>" in `~/.Trash` of the machine that holds it, with a text file that names the original places. Moves only, inside the same volume; nothing is ever removed or overwritten. When the Trash can not be written, it goes to `~/.tade/trash/` there, and the message says so.
+- Refused, saying why: a session a project runs or for which that is unknown, the session that runs tade, one that is open in a process that can not be closed, a conversation that changed or started again since the question.
+- After it: "Moved “<title>” to the Trash on <host>." No undo button; the text file says how to put it back.
+
+### Engine
+- `tade close <ref> [--yes] [--pid N] [--json]` for every row. Without `--yes` nothing changes; `--json` answers `{"ref","pid","ask","question","undo","session_id","host","name"}`, `ask: false` when no question is needed. With `--yes` the state is read again; a changed pid is refused; a new reason to ask is refused too, unless `--pid` came from a question.
+- `tade delete <ref|session id> [--host H] [--yes] [--pid N] [--json]` in the same way.
+- `tade history resume … --name NAME` for Undo. `tade kill`, `--linked` and `tade hide` keep working as before.
+- Closed conversations are kept in `~/.tade/hidden.json` with `closed: true` (host, session id, time); they are not counted as hidden, and dropped after 30 days or when the conversation runs again.
+
+### Tests
+- `close_test.go`, real throwaway sockets and the fake `claude`: idle closes without a question; working, waiting, unknown, worktree, linked and other kinds ask; undo keeps name, conversation and phone flag; closed ones leave Elsewhere and return when they run again; delete moves all files and nothing else, keeps going when a name exists in the Trash, falls back, refuses the cases above, does nothing without `--yes`, works through the fake ssh with spaces, quotes and Chinese in titles; a process that ignores SIGTERM keeps its files. Swift source checks: words, defaults, no "Stop…", "Stop agent" or "Hide from list" left.
+- In-app driver: ✕ on hover, Close and Undo, the working question, Delete with Cancel and with Move to Trash (a made-up home), the words of each menu.
+## AC-PUSH: events instead of polling (2026-12-24)
+
+Why: measured against another agent multiplexer (50 idle stand-in agents, Linux VM), the sidebar used 7.0 % of a core at idle against 1.7 %, and showed a new permission question after 731 ms (median) against 105 ms. Both come from capturing and parsing every pane each 1.2 s.
+
+How: the sidebar keeps one tmux control-mode connection to a session of its own, `_tadeterm_watch` (the prefix every list already leaves out). Its current window is empty, and the windows of the pool, the stage window and any other window that holds a tade agent are linked into it, so one connection hears all agents and never looks at one of them. The session has `destroy-unattached` set: it goes with the sidebar. tmux reports output per pane; only a pane that printed something is captured and classified. Commands of the regular refresh go over that connection, so no tmux process is started for them.
+
+| # | Criterion | Test |
+|---|---|---|
+| AC-PUSH1 | A permission question printed by an idle tade agent is on the sidebar's screen in under 60 ms (median of 10), also for the agent on the stage. | `TestPushQuestionOfIdleAgent` |
+| AC-PUSH2 | The same for an agent that was printing a spinner every 100 ms until then: under 200 ms (median of 10). | `TestPushQuestionAfterSpinner` |
+| AC-PUSH3 | With 50 agents that print nothing, 10 s start no tmux capture and no tmux process from the refresh of tade's own agents. | `TestPushSilentAgentsCostNothing` |
+| AC-PUSH4 | A pane that prints without pause is captured at most about once per 2 s, unless its output hints at a question. | `TestPushBusyPaneIsReadRarely`, `TestPushCaptureSchedule` |
+| AC-PUSH5 | States that depend on time still change without output: Working falls back to idle/done after the same times as before. An agent added, renamed, killed or dead shows within 2 s. | `TestPushTimeRulesAndAgentSet`, `TestPushAgentNamedLate` |
+| AC-PUSH6 | When the connection cannot be made or breaks (server restarted, tmux too old), the 1.2 s polling takes over within 2 s and nothing is lost; the connection is retried with growing pauses. | `TestPushConnectionBreaks`, `TestPushWithoutControlMode` |
+| AC-PUSH7 | The connection never changes the size of a window, never counts as "the user is attached", and ends with the sidebar. The sidebar's own output is not reported back to it. | `TestPushConnectionHasNoSideEffects`, `TestPushSwappedPanes`, `TestPushHintScan`, `TestPushOutputLine` |
+| AC-PUSH8 | With 12 agents and one on the stage, the sidebar, the tmux server and the connection's client together use less than 20 MB, counted as PSS on Linux (pages of shared libraries count once). There is one client, whatever is on the stage. The sidebar alone stays below 12 MB RSS. | `TestPushMemoryBudget` |
+| AC-PUSH9 | Transcript scans skip agents without output since their last scan. Looking for sessions tade did not start slows from 3 s to 10 s while there are none, and returns to 3 s once one is found, also while it is held back until its first context read (AC-LINKSTOP). A connection (a `claude remote-control` pane) is read again although it is silent, so that its conversation count stays right. | `TestPushCtxScanSkipsSilentAgents`, `TestPushExternalScanSlowsDown`, `TestLinkStopServerFromFirstSnapshot`, `TestPushCtxScanRereadsConnections` |
+| AC-PUSH10 | A working Claude screen, which redraws its input box (`❯`) with every spinner frame, is not read more often than other busy panes; its question (`❯ 1. Yes`, "Do you want …") still is. | `TestPushWorkingClaudeScreenIsReadRarely`, `TestPushHintScan` |
+| AC-PUSH11 | Focus events are as without the connection: a hidden agent gets no focus-in from it, and the agent on the stage gets focus-out when the person looks away or detaches. | `TestPushFocusEventsUnchanged` (same bytes with and without the connection) |
+| AC-PUSH12 | The connection's session is never shown or counted anywhere (agents, wall, save, stats, `tade link`), does not keep the server alive after the last agent and the UI are gone, and killing, moving or restoring agents works as before. A leftover one from a crashed sidebar is reused or replaced. A window that only that session has (a `tmux new-window` without a target) moves to the pool. On a host that runs the sidebar too, a conversation is neither labelled with it nor reused under its name. | `TestPushWatchSessionIsHidden`, `TestPushPaneHome`, `TestPushSwappedPanes`, `TestHistoryTadeAncestry`, `TestOneRowReuseOnAHost` |
+| AC-PUSH13 | An agent whose transcript can not be found or has no cost yet does not cause a scan every 15 s: the pauses grow (1 min, then 2 min) while its screen does not change. | `TestPushCtxScanPausesGrow` |
+| AC-PUSH14 | While agents work, a spinner frame (every 200 ms) writes only the spinner's cells, not the sidebar's lines; rows of conversations outside tade turn too. | `TestPushSpinnerWritesOnlyItsCells`, `TestPushSpinnerTurnsElsewhereRows` |
 
 ## AC-CI — the written rules are checks (2026-12-25)
 

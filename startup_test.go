@@ -135,15 +135,6 @@ func TestAgentsJSONFastWith20Shells(t *testing.T) {
 	}
 }
 
-// shortTmp is where directories with unix sockets go: their paths are limited to about 100 bytes,
-// which the usual temporary directory of a Mac nearly fills. ci/test.go gives each process its own.
-func shortTmp() string {
-	if d := os.Getenv("TADE_TEST_TMP"); d != "" {
-		return d
-	}
-	return "/tmp"
-}
-
 // Stale sockets (dead tmux servers) must be skipped by a connect(), never by spawning tmux.
 func TestLiveSocketsSkipsStale(t *testing.T) {
 	needTmux(t)

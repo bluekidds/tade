@@ -33,7 +33,7 @@ func TestUX_FooterHintsKeepWinningKeys(t *testing.T) {
 			}
 		}
 	}
-	if h := footerHints(hintCtx{Agent: true}, 80); !strings.Contains(h, "x kill") || strings.Contains(h, "x close") {
+	if h := footerHints(hintCtx{Agent: true}, 80); !strings.Contains(h, "x close") || strings.Contains(h, "x kill") {
 		t.Fatalf("agent hint: %q", h)
 	}
 	if h := footerHints(hintCtx{Agent: true, Ext: true}, 80); !strings.Contains(h, "x close") {

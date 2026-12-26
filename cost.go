@@ -210,6 +210,7 @@ type paneEnt struct {
 	At     int64  `json:"at"`
 	Tr     Ctx    `json:"tr"`
 	Sid    string `json:"sid,omitempty"` // claude session id of the pane (for the remembered official cost)
+	Cur    string `json:"cur,omitempty"` // the conversation its session file names (AC-MOVED)
 }
 
 const (

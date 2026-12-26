@@ -81,8 +81,15 @@ type remoteRow struct {
 	Project    *bool  `json:"project,omitempty"` // started by a Claude project; unset = transcript not read (AC-ONEROW)
 	CopyOf     string `json:"copy_of,omitempty"` // the Tade agent that already runs this conversation (AC-ONEROW)
 	named      bool   // the session file has a real (not derived) name
+	userNamed  bool   // one the person typed; only that beats a project's title
 	rawHost    string // ssh destination ("" = this Mac)
 	pane       string // pane id of the server ("" = not in tmux)
+	// AC-ELSEWHERE
+	projectID, thread string
+	canView           bool // there is a conversation file to show
+	// AC-MOVED: the conversation's own title, and whether Name is one Claude made up
+	title    string
+	autoName bool
 }
 
 // isRemoteSession says whether a session file describes a live session started from Claude.
@@ -128,7 +135,7 @@ func buildRemote(host string, es []sessEntry) []remoteRow {
 			Name: stripControl(sessName(sf)), Status: stripControl(sf.Status), UpdatedAt: sf.UpdatedAt,
 			WaitingFor: waitingFor, Parent: parent, rawHost: host, pane: pane,
 			Entrypoint: sf.Entrypoint, FileStatus: stripControl(sf.Status),
-			named: sf.Name != "" && sf.NameSource != "derived",
+			named: sf.Name != "" && sf.NameSource != "derived", userNamed: sf.Name != "" && sf.NameSource == "user",
 		}
 	}
 	rows := []remoteRow{}
@@ -227,9 +234,6 @@ func parseRemoteLinks(out string) map[string]string {
 // rcSocketDirs are the tmux socket directories searched for the server's pane. TADE_TMUX_DIR replaces them
 // (tests use it so the user's own tmux servers are never touched).
 func rcSocketDirs() []string {
-	if d := os.Getenv("TADE_TMUX_DIR"); d != "" {
-		return []string{d}
-	}
 	return localSocketDirs()
 }
 
@@ -299,31 +303,52 @@ const rcLinkAwk = `BEGIN { e = sprintf("%c", 27); b = sprintf("%c", 7); c = e "]
 
 // remoteFeedScript prints the session files, the state letters and then the link lines: one ssh call for all. ssh runs it
 // with the login shell (zsh on macOS), where an empty socket directory must not abort the script.
-const remoteFeedScript = `[ -n "$ZSH_VERSION" ] && setopt nonomatch; ` + remoteLooseScript + "; " + remoteStateScript + "; " + remoteLinkScript
+const remoteFeedScript = `[ -n "$ZSH_VERSION" ] && setopt nonomatch; ` + remoteHostScript + remoteLooseScript + "; " + remoteStateScript + "; " + remoteLinkScript
 
-// scanSessions reads the sessions of one host once, for both the loose and the remote list. marks are the state
-// letters of the remote sessions' transcripts, by session id.
-func scanSessions(host string) (loose []looseRow, es []sessEntry, screen, marks map[string]string, err error) {
+// scan is one read of one host.
+type scan struct {
+	loose  []looseRow
+	es     []sessEntry
+	screen map[string]string    // titles by bridge id
+	marks  map[string]string    // state letters by session id ("-" = no conversation file)
+	meta   map[string]projFacts // of a host; this Mac's are read in name()
+	// of a host: its name and the titles by session id
+	computer string
+	titles   map[string]string
+}
+
+// scanSessions reads the sessions of one host once, for both the loose and the remote list.
+func scanSessions(host string) (sc scan, err error) {
 	if isLocalHost(host) {
-		es = readLocalSessions()
+		sc.es = readLocalSessions()
 		var self map[int]bool
-		if len(es) > 0 {
+		if len(sc.es) > 0 {
 			self = selfAncestorsForList()
 		}
-		marks = map[string]string{}
-		for _, e := range es {
+		sc.loose = buildLoose("", sc.es, time.Now(), self)
+		sc.marks = map[string]string{}
+		for _, e := range sc.es {
 			if isRemoteSession(e) {
-				marks[e.sf.SessionID] = transcriptMarks(e.sf.SessionID)
+				sc.marks[e.sf.SessionID] = loadMarks(e.sf.SessionID)
 			}
 		}
-		return buildLoose("", es, time.Now(), self), es, localScreenTitles(es), marks, nil
+		for _, l := range sc.loose {
+			if _, ok := sc.marks[l.SessionID]; !ok {
+				sc.marks[l.SessionID] = loadMarks(l.SessionID)
+			}
+		}
+		sc.screen = localScreenTitles(sc.es)
+		return sc, nil
 	}
 	out, err := rcRunOn(host, remoteFeedScript)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return sc, err
 	}
-	es = parseLooseOutput(out)
-	return buildLoose(host, es, time.Now(), nil), es, parseRemoteLinks(out), parseRemoteMarks(out), nil
+	sc.es = parseLooseOutput(out)
+	sc.loose = buildLoose(host, sc.es, time.Now(), nil)
+	sc.screen, sc.marks, sc.meta = parseRemoteLinks(out), parseRemoteMarks(out), parseRemoteMeta(out)
+	sc.computer, sc.titles = parseRemoteHostname(out), parseRemoteTitles(out)
+	return sc, nil
 }
 
 // ---- title from the transcript (this Mac) -----------------------------------------------------------
@@ -455,10 +480,13 @@ func parentState(p Pane, st State, busy map[string]bool) State {
 
 // ---- surfaces ---------------------------------------------------------------------------------------
 
-// withRemoteTotals counts the "From Claude" rows as waiting / working in the totals line too; "agents" stays
-// agents only, as in the Mac app (AC-RCTERM).
-func withRemoteTotals(t deckTotals, remote []remoteRow) deckTotals {
-	for _, r := range remote {
+// withElsewhereTotals counts the conversations outside tade as waiting / working in the totals line too;
+// "agents" stays agents only, as in the Mac app (AC-RCTERM). Hidden ones are not counted.
+func withElsewhereTotals(t deckTotals, items []elseItem) deckTotals {
+	for _, r := range items {
+		if r.Hidden {
+			continue
+		}
 		switch r.Status {
 		case "waiting":
 			t.Waiting++
@@ -467,23 +495,6 @@ func withRemoteTotals(t deckTotals, remote []remoteRow) deckTotals {
 		}
 	}
 	return t
-}
-
-// visibleLoose leaves out of a UI's loose sections the desktop-app sessions that are listed as remote rows
-// (AC-RCCHAT). `tade loose` itself is not filtered.
-func visibleLoose(loose []looseRow, remote []remoteRow) []looseRow {
-	listed := map[string]bool{}
-	for _, r := range remote {
-		listed[r.Ref] = true
-	}
-	out := []looseRow{}
-	for _, l := range loose {
-		if l.Entrypoint == "claude-desktop" && listed[l.Ref] {
-			continue
-		}
-		out = append(out, l)
-	}
-	return out
 }
 
 // openURL opens a conversation in the browser, without a shell (replaced in tests).

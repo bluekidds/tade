@@ -47,9 +47,9 @@ med() { printf '%s\n' "$@" | sort -g | awk '{v[NR]=$1} END{printf "%s (%s-%s)", 
 
 hz=$(getconf CLK_TCK)
 echo "== memory in KB, median (min-max) of 3 fresh servers"
-echo "N | sidebar RSS | sidebar Pss | tmux server RSS | tmux server Pss | wrappers left"
+echo "N | sidebar RSS | sidebar Pss | tmux server RSS | tmux server Pss | control clients | their RSS (summed) | their Pss | total Pss | wrappers left"
 for n in 0 5 20 50; do
-  a=() b=() c=() d=() w=() cpu=() cs=() ct=()
+  a=() b=() c=() d=() w=() e=() f=() g=() total=() cpu=() cs=() ct=() cc=()
   for run in 1 2 3; do
     (cd "$tmp/work" && "$bin" new claude --name a1 >/dev/null) && first=1 || first=0
     [ "$first" = 1 ] || { echo "could not start tade" >&2; exit 1; }
@@ -61,9 +61,12 @@ for n in 0 5 20 50; do
     script -qfc "stty cols 200 rows 50; exec tmux -L $sock attach -t _ui" /dev/null <&3 >/dev/null 2>&1 &
     client=$!
     sleep 10
-    [ "$(t list-clients | wc -l)" -ge 1 ] || { echo "client did not attach" >&2; exit 1; }
+    # the sidebar's own control-mode clients are not the person
+    [ "$(t list-clients -F '#{client_control_mode}' | grep -c '^0')" -ge 1 ] || { echo "client did not attach" >&2; exit 1; }
+    ctl=$(t list-clients -F '#{client_control_mode} #{client_pid}' | awk '$1==1{print $2}')
     agents=0 wrap=0
-    for p in $(t list-panes -a -F '#{pane_pid}'); do
+    # the sidebar's watch session shows the agents' windows a second time, and has a pane without a process
+    for p in $(t list-panes -a -F '#{session_name} #{pane_pid}' | awk '$1 !~ /^_tadeterm_/{print $2}'); do
       cmd=$(tr '\0' ' ' < "/proc/$p/cmdline")
       case "$cmd" in *"$tmp/bin/claude"*) agents=$((agents+1)) ;; esac
       case "$cmd" in *" _exec "*) wrap=$((wrap+1)) ;; esac
@@ -72,12 +75,18 @@ for n in 0 5 20 50; do
     sb=$(t display-message -p -t "$(t show-options -gqv @tade_sidebar)" '#{pane_pid}')
     srv=$(t display-message -p '#{pid}')
     a+=("$(rss "$sb")"); b+=("$(pss "$sb")"); c+=("$(rss "$srv")"); d+=("$(pss "$srv")"); w+=("$wrap")
+    cr=0 cp=0 cn=0
+    for p in $ctl; do cr=$((cr+$(rss "$p"))); cp=$((cp+$(pss "$p"))); cn=$((cn+1)); done
+    e+=("$cr"); f+=("$cp"); g+=("$cn")
+    total+=("$(($(pss "$sb")+$(pss "$srv")+cp))")
     if [ "$n" = 50 ]; then
-      s0=$(ticks "$sb"); v0=$(ticks "$srv"); t0=$(date +%s.%N)
+      # the control clients are live children of the sidebar, so its ticks do not include them
+      cticks() { local sum=0 p; for p in $ctl; do sum=$((sum+$(ticks "$p"))); done; echo "$sum"; }
+      s0=$(ticks "$sb"); v0=$(ticks "$srv"); k0=$(cticks); t0=$(date +%s.%N)
       sleep 30
-      s1=$(ticks "$sb"); v1=$(ticks "$srv"); t1=$(date +%s.%N)
+      s1=$(ticks "$sb"); v1=$(ticks "$srv"); k1=$(cticks); t1=$(date +%s.%N)
       pct() { awk -v d="$1" -v hz="$hz" -v a="$t0" -v b="$t1" 'BEGIN{printf "%.2f", 100*d/hz/(b-a)}'; }
-      cs+=("$(pct $((s1-s0)))"); ct+=("$(pct $((v1-v0)))"); cpu+=("$(pct $((s1-s0+v1-v0)))")
+      cs+=("$(pct $((s1-s0)))"); ct+=("$(pct $((v1-v0)))"); cc+=("$(pct $((k1-k0)))"); cpu+=("$(pct $((s1-s0+v1-v0+k1-k0)))")
     fi
     t kill-server 2>/dev/null || true
     kill "$client" 2>/dev/null || true
@@ -86,8 +95,8 @@ for n in 0 5 20 50; do
     sleep 1
     rm -rf "$tmp/th" "$tmp/work"; mkdir -p "$tmp/th" "$tmp/work"
   done
-  echo "$n | $(med "${a[@]}") | $(med "${b[@]}") | $(med "${c[@]}") | $(med "${d[@]}") | $(med "${w[@]}")"
+  echo "$n | $(med "${a[@]}") | $(med "${b[@]}") | $(med "${c[@]}") | $(med "${d[@]}") | $(med "${g[@]}") | $(med "${e[@]}") | $(med "${f[@]}") | $(med "${total[@]}") | $(med "${w[@]}")"
   if [ "$n" = 50 ]; then
-    echo "== idle CPU over 30 s at N=50, % of one core: sidebar $(med "${cs[@]}") | tmux server $(med "${ct[@]}") | both $(med "${cpu[@]}")"
+    echo "== idle CPU over 30 s at N=50, % of one core: sidebar $(med "${cs[@]}") | tmux server $(med "${ct[@]}") | control clients $(med "${cc[@]}") | all $(med "${cpu[@]}")"
   fi
 done

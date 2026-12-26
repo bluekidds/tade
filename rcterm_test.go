@@ -483,7 +483,7 @@ func TestRCTermTakeoverEndToEnd(t *testing.T) {
 	}
 	eventually(t, "argv", func() bool { b, _ := os.ReadFile(argvOut); return strings.Contains(string(b), "--resume") })
 	b, _ := os.ReadFile(argvOut)
-	if got := strings.Fields(string(b)); !reflect.DeepEqual(got, []string{"--resume", sidA, "--model", "X", "--remote-control"}) {
+	if got := strings.Fields(string(b)); !reflect.DeepEqual(got, []string{"--resume", sidA, "--model", "X", "--remote-control", "Tade-fake-remote"}) {
 		t.Fatalf("argv = %v", got)
 	}
 	if paneOf(e, "fake-remote") == "" {
@@ -492,7 +492,7 @@ func TestRCTermTakeoverEndToEnd(t *testing.T) {
 }
 
 func TestRCTermRemoteTotals(t *testing.T) {
-	got := withRemoteTotals(deckTotals{Agents: 1, Idle: 1}, []remoteRow{{Status: "busy"}, {Status: "waiting"}, {Status: "idle"}})
+	got := withElsewhereTotals(deckTotals{Agents: 1, Idle: 1}, []elseItem{{Status: "busy"}, {Status: "waiting"}, {Status: "idle"}})
 	if got.Agents != 1 || got.Working != 1 || got.Waiting != 1 || got.Idle != 1 {
 		t.Errorf("%+v", got)
 	}
@@ -771,24 +771,15 @@ func TestRCTermTakeoverDesktop(t *testing.T) {
 }
 
 func TestRCTermSwiftSources(t *testing.T) {
-	read := func(f string) string {
-		b, err := os.ReadFile("mac/Sources/Tade/" + f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
+	b, err := os.ReadFile("mac/Sources/Tade/Elsewhere.swift")
+	if err != nil {
+		t.Fatal(err)
 	}
-	engine, chat := read("Engine.swift"), read("RemoteChat.swift")
-	for _, w := range []string{`sessionID = "session_id"`, "forKey: .entrypoint", `fileStatus = "file_status"`} {
-		if !strings.Contains(engine, w) {
-			t.Errorf("Engine.swift lacks %q", w)
-		}
-	}
-	for _, w := range []string{`["follow", session.sessionID, "--host", host]`, `"local"`, `["takeover", "--yes", r.ref]`,
-		`r.entrypoint == "claude-desktop"`, "desktop app may start its own copy again",
-		"It starts in the default permission mode of that machine."} {
-		if !strings.Contains(chat, w) {
-			t.Errorf("RemoteChat.swift lacks %q", w)
+	// AC-ELSEWHERE: moving is `tade continue`; the follow terminal is as before.
+	for _, w := range []string{`sessionID = "session_id"`, `["follow", sessionID, "--host", isLocal ? "local" : host]`,
+		`["continue", s.ref]`} {
+		if !strings.Contains(string(b), w) {
+			t.Errorf("Elsewhere.swift lacks %q", w)
 		}
 	}
 }

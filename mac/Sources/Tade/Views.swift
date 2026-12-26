@@ -5,6 +5,7 @@ import AppKit
 
 /// Test-instance marker: TADE_SOCKET starting with benchtest/tadetest => "tade — TEST".
 let testInstanceTitle: String = {
+    if AppDefaults.isolated { return "tade — TEST" }
     let sock = ProcessInfo.processInfo.environment["TADE_SOCKET"] ?? ""
     return (sock.hasPrefix("benchtest") || sock.hasPrefix("tadetest")) ? "tade — TEST" : "tade"
 }()
@@ -18,8 +19,8 @@ struct ContentView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 200, ideal: 270, max: 360)
         } detail: {
-            if let r = engine.selectedRemote {
-                RemoteChatView(session: r)
+            if let s = engine.selectedElsewhere {
+                ElsewhereDetailView(session: s).id(s.id)
             } else if let a = engine.selected {
                 DetailView(agent: a)
             } else {
@@ -51,7 +52,6 @@ struct DetailView: View {
     @EnvironmentObject var engine: Engine
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let agent: Agent
-    @State private var confirmKill = false
     @State private var showReview = false
     @State private var terminalFocused = false
     @State private var disconnected = false
@@ -66,7 +66,9 @@ struct DetailView: View {
         VStack(spacing: 0) {
             ConnectionBanner()
             topBar
+            if agent.isServer { ConnectionLine(host: agent.hostLabel) }
             MoveReminderLine(agent: agent.name)
+            LeftoverLine(agent: agent.name)
             Divider().overlay(Theme.line)
             if agent.state == "waiting" { approvalBar }
             terminalArea
@@ -80,13 +82,23 @@ struct DetailView: View {
                     .help("Open this agent in Terminal")
                 if !agent.readOnly {
                     Button { engine.pin(agent) } label: { Label(agent.pinned ? "Unpin" : "Pin", systemImage: agent.pinned ? "pin.slash" : "pin") }
-                    Button(role: .destructive) { confirmKill = true } label: { Label("Stop", systemImage: "stop.circle") }
-                        .help("Stop this agent")
+                }
+                if agent.isServer {
+                    Button(role: .destructive) { engine.close(agent) } label: { Label("Disconnect…", systemImage: "xmark.circle") }
+                        .help("Disconnect. It asks first.")
+                } else {
+                    Button { engine.close(agent) } label: { Label("Close", systemImage: "xmark.circle") }
+                        .help("Close")
+                        .disabled(engine.closing.contains(agent.name))
+                }
+                if agent.canDelete {
+                    Menu {
+                        Button("Close") { engine.close(agent) }
+                        Button("Delete conversation…", role: .destructive) { engine.delete(CloseTarget(agent)) }
+                    } label: { Label("Actions", systemImage: "ellipsis.circle") }
+                        .help("Actions")
                 }
             }
-        }
-        .confirmationDialog("Stop \(agent.displayName)?", isPresented: $confirmKill) {
-            Button("Stop agent", role: .destructive) { engine.kill(agent) }
         }
         .sheet(isPresented: $showReview) { ReviewSheet(agent: agent) }
         .onChange(of: agent.name) { _ in terminalFocused = false; disconnected = false; session = 0 }
@@ -97,7 +109,8 @@ struct DetailView: View {
             TerminalPausedView { engine.resumeTerminal() }
                 .onAppear { terminalFocused = false }
         } else {
-            LiveTerminalView(args: ["term", agent.name], fontSize: CGFloat(fontSize), focused: $terminalFocused, disconnected: $disconnected)
+            LiveTerminalView(args: ["term", agent.name], fontSize: CGFloat(fontSize), focused: $terminalFocused, disconnected: $disconnected,
+                             agentName: agent.name)
                 .id("\(agent.name)#\(session)")
                 .overlay {
                     // "Reading …" until the terminal has had time to attach (one-shot task, no timer; cancelled when the id changes).
@@ -158,27 +171,31 @@ struct DetailView: View {
         ViewThatFits(in: .horizontal) {
             bar(compact: false)
             bar(compact: true)
+            bar(compact: true, showHost: false) // narrowest: here a long name is cut off
         }
         .padding(.horizontal, Space.lg).padding(.vertical, Space.sm)
         .background(Theme.panel)
     }
 
-    private func bar(compact: Bool) -> some View {
+    private func bar(compact: Bool, showHost: Bool = true) -> some View {
         HStack(spacing: Space.sm + 2) {
-            StateIcon(state: agent.state)
+            StateIcon(state: agent.iconState)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: Space.sm) {
                     Text(agent.displayName).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text).lineLimit(1)
-                    Text(agent.state.capitalized).font(.caption.weight(.medium)).foregroundStyle(stateColor(agent.state))
+                        .help(agent.displayName)
+                    Text(agent.isServer ? agent.connectionWords : agent.state.capitalized).font(.caption.weight(.medium)).foregroundStyle(stateColor(agent.state))
+                        .fixedSize()
                 }
                 if !compact, let t = agent.titleText {
-                    Text(t).font(.caption).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.tail)
+                    Text(t).font(.caption).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.tail).help(t)
                 }
             }
             .layoutPriority(1)
-            Chip(agent.hostLabel, icon: "desktopcomputer")
-            Chip(agent.agent, icon: kindSymbol(agent.agent))
-            if !compact && !agent.model.isEmpty { Chip(agent.model) }
+            // chips never wrap; when space runs out they are left out and the name keeps the room
+            if showHost { Chip(agent.hostLabel, icon: "desktopcomputer").fixedSize() }
+            if !compact { Chip(agent.agent, icon: kindSymbol(agent.agent)).fixedSize() }
+            if !compact && !agent.model.isEmpty { Chip(agent.model).fixedSize() }
             Spacer(minLength: Space.sm)
             if let pct = agent.ctxPercent {
                 ContextMeter(pct: pct, width: 64).help(ctxHelp(agent.ctx))
@@ -233,6 +250,26 @@ struct DetailView: View {
         .padding(.horizontal, Space.lg).padding(.vertical, Space.sm)
         .background(Theme.waiting.opacity(0.14))
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Says what a `claude remote-control` pane is for (AC-LINKSTOP).
+struct ConnectionLine: View {
+    let host: String
+
+    var body: some View {
+        let place: String = host == "This Mac" ? "this Mac" : host
+        let text: String = "This lets your phone and Claude projects start conversations on \(place). The conversations are listed under Elsewhere and Claude projects."
+        return HStack(spacing: Space.sm) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+            Text(text).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .font(.caption)
+        .foregroundStyle(Theme.muted)
+        .padding(.horizontal, Space.lg).padding(.vertical, 6)
+        .background(Theme.panel)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -419,10 +456,14 @@ struct Chip: View {
 
 struct EmptyStateView: View {
     @EnvironmentObject var engine: Engine
-    /// ⌘J goes through agents only, so waiting "From Claude" rows are counted apart (AC-PHONESET).
-    private var fromClaudeWaiting: String {
-        let n: Int = engine.remote.filter { (r: RemoteSession) -> Bool in StatusFilter.needs.acceptsRemote(r) }.count
-        return n > 0 ? " · \(n) waiting under From Claude" : ""
+    /// ⌘J goes through agents only, so waiting conversations from elsewhere are counted apart (AC-PHONESET).
+    private var waitingElsewhere: String {
+        let waiting: [ElsewhereSession] = engine.waitingElsewhere
+        let free: Int = waiting.filter { !$0.inProjects }.count
+        let held: Int = waiting.count - free
+        var text: String = free > 0 ? " · \(free) waiting under Elsewhere" : ""
+        if held > 0 { text += " · \(held) waiting under Claude projects" }
+        return text
     }
 
     var body: some View {
@@ -447,7 +488,7 @@ struct EmptyStateView: View {
             } else {
                 Image(systemName: "sidebar.left").font(.system(size: 42)).foregroundStyle(Theme.muted)
                 Text("Select an agent").font(.title3).foregroundStyle(Theme.text)
-                Text("\(engine.attentionList.count) need you · ⌘J jumps to the next one · ⇧⌘W opens the wall" + fromClaudeWaiting)
+                Text("\(needYou(engine.attentionList.count)) · ⌘J jumps to the next one · ⇧⌘W opens the wall" + waitingElsewhere)
                     .foregroundStyle(Theme.muted)
             }
         }
@@ -468,13 +509,18 @@ struct ToastView: View {
                     .font(.callout)
                     .lineLimit(6)
                     .foregroundStyle(engine.toastIsError ? Theme.error : Theme.text)
+                if let button = engine.toastButton {
+                    Button(button.title) { engine.press(button) }
+                        .controlSize(.small)
+                        .padding(.leading, Space.sm)
+                }
             }
             .frame(maxWidth: 560)
             .padding(.horizontal, 14).padding(.vertical, 8)
             .background(Capsule().fill(Theme.panel).shadow(radius: 6))
             .padding(.bottom, 70)
             .transition(.opacity)
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .contain)
         }
     }
 }
@@ -919,7 +965,7 @@ struct HelpSheet: View {
                  "Click the terminal and type like in any terminal. ⌘⇧M sends a tade bus message instead. Waiting for approval? Use Approve / Deny.")
             step(4, "plus", "Start new agents",
                  "⌘N: Claude, Codex, Grok, Antigravity or Muse, or a role — planner (Opus), dev (Sonnet), ops (Haiku).")
-            Text("Need the full terminal? Toolbar › Open in Terminal. Your own sessions are never stopped by tade.")
+            Text("Done with one? ✕ on its row (or ⌘⌫ in the sidebar) closes it; it stays in Past conversations. Need the full terminal? Toolbar › Open in Terminal. tade ends a session of your own only when you close or delete it and say yes.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Spacer()
@@ -934,7 +980,7 @@ struct HelpSheet: View {
     }
 
     private func finish() {
-        UserDefaults.standard.set(true, forKey: "onboarded")
+        AppDefaults.store.set(true, forKey: "onboarded")
         dismiss()
     }
 

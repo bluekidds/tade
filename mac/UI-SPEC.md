@@ -17,7 +17,7 @@ Goal: the Mac app stays a thin SwiftUI client of the `tade` CLI (no WebKit, no h
 |---|---|
 | 38.1 | Sidebar: pinned **Needs you (N)** section on top (agents whose `attention` field is set, else state waiting/needs-input/error; errors first), then **Pinned**, then **host → project** `DisclosureGroup`s whose labels read `name · count · N waiting`. With a single host the host level is skipped. Collapsed state persists (`collapsedGroups`). Groups open while searching. |
 | 38.2 | Compact row: state symbol (pulse only for waiting), name, kind symbol + label, task/project line, thin ctx bar (<60 neutral, 60–80 amber, >80 red + `!`), `%`, cost. No `ProgressView` per row. |
-| 38.3 | Search (⌘F, `.searchable`) filters name, project (`group` field or cwd basename), kind, model, role, host and title. ↑/↓ select (native List), **⌘J** jumps to the next agent needing you (wraps; toast when none). Headless job moved to ⇧⌘J. Palette has the same action. |
+| 38.3 | Search (⌘F, the sidebar's own `NSSearchField`) filters name, project (`group` field or cwd basename), kind, model, role, host and title. ↑/↓ select (native List), **⌘J** jumps to the next agent needing you (wraps; toast when none). Headless job moved to ⇧⌘J. Palette has the same action. |
 | 38.4 | `group` and `attention` (bool or string) and `budget` (object `{pct,spent,limit}` or number) in `tade watch` JSON are optional and decoded leniently (`Flex`, `BudgetInfo`): a missing or odd value never breaks the snapshot. |
 | 38.5 | Toolbar totals: agents · waiting · working · summed cost, plus budget % when `budget` is present (amber ≥70, red >90). |
 | 38.6 | Terminal pane: SF Mono 12.5 pt, 16×12 inset, dark canvas, 2 px focus ring (accent for own agents, amber for linked sessions); slim top bar with name, state, host, kind, model, ctx meter, cost and quick actions Approve (Enter), Esc, Interrupt (C-c), Review, Message (⌘⇧M). Actions that send keys are disabled for linked (ext) sessions. Typing, IME, paste, Review and notifications (incl. 80 % ctx) unchanged. |
@@ -74,9 +74,43 @@ Not built yet / needs a Mac: compile + visual pass; prompt formats of Codex/Grok
 CLI contracts assumed: `tade hosts` (existing), `tade dirs --recent [--host H] --json` → `{"dirs":[..]}`, `tade dirs --host H --json [<path>]` → `{"path":"/abs","dirs":["a","b"]}` (empty path = remote home), `tade new <agent> [--host H] [--dir D] [--name N] [--model M] [--worktree] [--yolo]` printing `<name> <id>` on its last stdout line; watch JSON `owned` (optional Bool).
 Not compiled here (no toolchain).
 
-## "From Claude" sessions (AC-ONEROW)
+## New agent and settings (AC-PHONESET)
 
-- A row shows the live conversation read-only (`tade follow`) in the whole pane. No web view. A typed key changes nothing and shows one line for a few seconds; no key and no paste reaches the viewer.
-- Header: state, name, host, folder, state word, "Move to Tade", "…" with "Open in browser". The button is disabled when a Claude project runs the session or that is not known; it is absent when the session has ended or is a second copy.
-- "Move to Tade" always asks; Cancel is the default. The new agent is then selected, and a line under its header asks to archive the old entry ("Show it", "Done"); it stays until "Done".
 - New agent sheet: "Also on my phone and claude.ai" is on by default for Claude agents. Settings (⌘,) changes the default; the sheet changes it for one agent (AC-PHONESET).
+
+## Conversations from elsewhere (AC-ELSEWHERE)
+
+The app shows the engine's one list (`elsewhere` in `tade watch`; missing = empty) and merges nothing itself. Only Claude conversations are listed for now; other AIs come later (ROADMAP.md).
+
+- **Sidebar order:** Needs you, Pinned, Agents, then "Elsewhere (N)" (open), "Claude projects · view only (N)" (closed; also while it is unknown whether a project runs one), "Connections (N)" (closed), "Hidden (N)" (closed). Empty groups are left out. A closed group with a waiting conversation says "1 waiting". The only button in a row is "✕" (see Close and Delete).
+- **Elsewhere row:** state icon, name, kind icon and word; second line: where it runs, host, state when it works or waits, and in amber "stops if SSH drops" / "stops if the window closes".
+- **Counting:** an *agent* is an agent tade lists that is not a connection and not hidden. The toolbar's "agents" counts agents only. "waiting" and "working" (toolbar, menu bar), and the chips All / Needs you / Working / Idle, count agents **and** conversations from elsewhere and projects, hidden ones excluded; connections are never counted. The menu bar lists the waiting conversations too. ⌘J goes through agents only; the start page says how many wait under Elsewhere and Claude projects.
+- **Filters:** search and the status filter work on all groups; connections show only under "All". The project filter is about agents and leaves the other groups out. "Hide idle agents" leaves them alone.
+- **Detail:** header (state, name, "View only" or where it runs, host, "…"). The conversation is `tade follow`: no caret, no ring, never first responder; it scrolls, and its selected text copies with ⌘C. When tade can not show it (`can_view` false), one line says so instead.
+- **Field:** a native NSTextView, "Type to continue here…". A click on the row puts the keyboard there; arrow keys keep it in the sidebar, Return moves to the field. A character typed with the pointer over the detail area goes to the field, the first one included. Shift-Return makes a new line. While an input method composes, Return and Esc are its own.
+- **Question:** in place, as soon as the field holds text (or after "Continue in Tade" or Return). "Continue here" (Return) / "Cancel" (Esc; the text stays; Return opens the question again). While the conversation works, Return does nothing and the button has to be clicked. No modal window.
+- **Continuing:** `tade continue <ref> [--draft TEXT] --yes --json`; "Continuing…", the text stays. The new agent is selected and has the keyboard if the person still looks at the row. Text that was not drafted stands under the agent's header with "Copy" and "Insert" (pasted into the input line without Enter). A failure shows its reason above the field. "Last step: archive the old entry…" only when there was an old entry.
+- **View only:** "A Claude project runs this one, so you can only read it here." / "To answer, open it in the project." and "Open in project". A typed character makes the bar flash once (Reduce Motion: a border) and VoiceOver reads it.
+- **Actions** (row menu and "…"): Continue in Tade, Show its window (when `can_focus`), Open in browser, Close, Delete conversation…. Claude projects: Open in project, Remove from list.
+- Drafts are kept by conversation while the app runs. The selection stays when a row changes group.
+- A second instance with its own `TADE_HOME` or `TADE_SOCKET` keeps its preferences in a suite of its own and is titled "tade — TEST".
+
+## Connections and hidden rows (AC-LINKSTOP)
+
+- A `claude remote-control` pane (`server` in the watch JSON) is a connection: antenna icon, "Connection · N conversations" (or "no conversations", or just "Connection" when unknown), no context bar or cost. Under its header one line says what it is for.
+- A connection has "Disconnect…" (row menu, toolbar, menu bar); the engine's question names the conversations that end with it.
+- Hidden agents are not in lists, counts, ⌘J, the wall or notifications. "Hidden (N)" at the end of the sidebar is closed by default and has "Show" on each name. Connections are under "Connections (N)".
+
+## Close and Delete (AC-CLOSE)
+
+- **Words:** "Close" and "Delete conversation…" (claude only) on agents and on conversations from elsewhere, "Remove from list" on view-only rows, "Disconnect…" on connections. In the row menu, the header's "…" menu and toolbar, and the menu bar's "Conversation" menu. "Stop" is kept only for a running turn ("Interrupt").
+- **✕:** on the row under the pointer and on the selected one, at least 24 × 24 pt, help "Close", VoiceOver "Close <name>". It lies over the state word and kind, so the row keeps its height; "Yes"/"No" stay usable; a click does not select the row. Not on view-only rows and connections. The second click of a double click does nothing.
+- **⌘⌫:** closes the selected row only while the sidebar list is first responder (never in a terminal or a field, never a connection). The row menu shows the key; the menu bar item has none, so that no menu takes it from a text view.
+- **Question:** `tade close <ref> --json` says whether to ask and words it; Cancel is the default, the other button is "Close", "Disconnect" or "Move to Trash". `--pid` goes with `--yes` only after an answered question (Delete always asks).
+- A row being closed or deleted is dimmed until it is gone. When the selected one goes, the start page shows; nothing else is opened and no terminal takes the keyboard.
+- **Toast:** the engine's words for 10 s, with "Undo" when the engine offers it (`tade history resume <id> --name <name>`, then the agent is selected). A later toast replaces it; "Undo" of a toast that is gone does nothing. A move reminder of a closed agent is dropped, and comes back with Undo.
+- **Past conversations:** "Delete conversation…" in each row's "…" and context menu; the result is written in the sheet.
+
+| Key | Action |
+|---|---|
+| ⌘⌫ | Close the selected row (sidebar has the keyboard) |

@@ -3,6 +3,21 @@ import SwiftUI
 import AppKit
 import Darwin
 
+// MARK: - Preferences
+
+/// An instance with its own TADE_HOME or TADE_SOCKET (a test instance) keeps its preferences in a suite of its own,
+/// so it never writes the owner's.
+enum AppDefaults {
+    private static let env: [String: String] = ProcessInfo.processInfo.environment
+    private static let mark: String = (env["TADE_HOME"] ?? "") + "|" + (env["TADE_SOCKET"] ?? "")
+    static let isolated: Bool = mark != "|"
+    static let store: UserDefaults = {
+        if !isolated { return .standard }
+        let safe: String = String(mark.map { (c: Character) -> Character in c.isLetter || c.isNumber ? c : "-" })
+        return UserDefaults(suiteName: "dev.tade.instance." + safe) ?? .standard
+    }()
+}
+
 // MARK: - Model (mirrors `tade watch` JSON)
 
 /// Context / token usage of one session (`ctx` in the watch JSON). -1 means unknown; older tade builds omit it.
@@ -67,14 +82,20 @@ struct Agent: Codable, Identifiable, Hashable {
     let ctx: AgentCtx?   // context usage; absent from older tade builds
     let group: Flex?     // engine-provided project group (optional; falls back to the cwd basename)
     let attention: Flex? // engine-provided "needs you" flag (optional; bool or reason string)
+    let server: Bool?    // a `claude remote-control` server: a connection, not a conversation (AC-LINKSTOP)
+    let children: Int?   // conversations running through that connection; absent = unknown
+    let hidden: Bool?    // left out of lists until "Show"
+    let session_id: String? // a claude agent's current conversation; absent when not known
 
     var ctxPercent: Double? { ctx?.percent }
     /// Linked sessions that tade did not create stay read-only for quick actions; `owned` remote sessions behave like local ones.
     var readOnly: Bool { ext && owned != true }
     /// Internal helper sessions (terminal bridges) never show in the UI.
-    var hidden: Bool { name.hasPrefix("_tadeterm_") || displayName.hasPrefix("_tadeterm_") }
+    var isHelper: Bool { name.hasPrefix("_tadeterm_") || displayName.hasPrefix("_tadeterm_") }
 
     var id: String { name }
+    /// Only a claude conversation can be deleted: tade knows where its files are.
+    var canDelete: Bool { agent == "claude" && !isServer }
     /// The title without surrounding whitespace, nil when empty.
     var titleText: String? {
         guard let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
@@ -103,10 +124,95 @@ struct Agent: Codable, Identifiable, Hashable {
     }
     /// Host label: "local" reads as "This Mac".
     var hostLabel: String { host.isEmpty || host == "local" ? "This Mac" : host }
+    var folder: String { (dir as NSString).lastPathComponent }
     var groupTitle: String {
         if project.hasSuffix(" · tmux") { return String(project.dropLast(7)).uppercased() + " · PROTECTED" }
         return (project as NSString).lastPathComponent
     }
+}
+
+/// Text waiting to be put into an agent's input line.
+struct PendingInsert: Equatable {
+    let id: Int
+    let agent: String
+    let text: String
+}
+
+/// The answer of `tade close --json` and `tade delete --json` without `--yes`: what to ask before anything happens.
+struct EngineQuestion: Decodable {
+    let ask: Bool?
+    let question: String?
+    let pid: Int?
+    /// The agent's name, or the name of the conversation; `title` comes with a delete.
+    let name: String?
+    let title: String?
+
+    static func parse(_ output: String) -> EngineQuestion? {
+        for line in output.split(separator: "\n") where line.hasPrefix("{") {
+            if let q = try? JSONDecoder().decode(EngineQuestion.self, from: Data(line.utf8)) { return q }
+        }
+        return nil
+    }
+
+    /// Cancel is the first and default button. The text is cut after the first question mark that follows `after`
+    /// (the name, which may hold a question mark of its own). Main thread.
+    static func confirm(_ question: String, after name: String, button: String) -> Bool {
+        let alert = NSAlert()
+        let from: String.Index = question.range(of: name)?.upperBound ?? question.startIndex
+        if let mark = question.range(of: "? ", range: from..<question.endIndex) {
+            alert.messageText = String(question[..<mark.lowerBound]) + "?"
+            alert.informativeText = String(question[mark.upperBound...])
+        } else {
+            alert.messageText = question
+        }
+        alert.alertStyle = .warning
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let go = alert.addButton(withTitle: button)
+        go.hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}
+
+/// The answer of `tade close --yes --json` and `tade delete --yes --json`.
+struct ActionDone: Decodable {
+    let done: Bool
+    let message: String
+    let session_id: String?
+    let host: String?
+    let undo: Bool?
+
+    static func parse(_ output: String) -> ActionDone? {
+        for line in output.split(separator: "\n").reversed() where line.hasPrefix("{") {
+            if let a = try? JSONDecoder().decode(ActionDone.self, from: Data(line.utf8)) { return a }
+        }
+        return nil
+    }
+}
+
+/// What Close and Delete act on.
+struct CloseTarget {
+    /// For the engine: an agent's name, the ref of a conversation from elsewhere, or a session id.
+    let ref: String
+    /// The sidebar row that is dimmed meanwhile (agent name, or id of a conversation from elsewhere); "" = no row.
+    let key: String
+    /// Set only for a past conversation on another machine.
+    var host: String = ""
+
+    init(ref: String, key: String, host: String = "") {
+        self.ref = ref
+        self.key = key
+        self.host = host
+    }
+    init(_ a: Agent) { self.init(ref: a.name, key: a.name) }
+    init(_ s: ElsewhereSession) { self.init(ref: s.ref, key: s.id) }
+}
+
+/// The button of a toast ("Undo").
+struct ToastButton {
+    let id = UUID()
+    let title: String
+    let action: () -> Void
 }
 
 /// One row of `tade hosts inspect --json`.
@@ -200,112 +306,15 @@ struct BudgetInfo: Codable, Equatable {
     var percent: Double? { pct.flatMap { $0 >= 0 ? $0 : nil } }
 }
 
-/// A Claude session running outside tmux (AC-PROTECT). Decoded tolerantly: any missing field gets a safe default.
-struct LooseSession: Codable, Equatable, Identifiable {
-    let ref: String
-    let host: String
-    let name: String
-    let status: String
-    let entrypoint: String
-    let risk: String
-    let alive: Bool
-    let isSelf: Bool
-    var id: String { ref }
-    var ended: Bool { risk == "ended" }
-
-    enum CodingKeys: String, CodingKey { case ref, host, name, status, entrypoint, risk, alive, isSelf = "self" }
-
-    init(from d: Decoder) throws {
-        let c = try d.container(keyedBy: CodingKeys.self)
-        ref = (try? c.decode(String.self, forKey: .ref)) ?? ""
-        host = (try? c.decode(String.self, forKey: .host)) ?? ""
-        name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        status = (try? c.decode(String.self, forKey: .status)) ?? ""
-        entrypoint = (try? c.decode(String.self, forKey: .entrypoint)) ?? ""
-        risk = (try? c.decode(String.self, forKey: .risk)) ?? ""
-        alive = (try? c.decode(Bool.self, forKey: .alive)) ?? true
-        isSelf = (try? c.decode(Bool.self, forKey: .isSelf)) ?? false
-    }
-}
-
-/// A session started from Claude (AC-RC: projects, phone, web). Decoded tolerantly.
-struct RemoteSession: Codable, Equatable, Identifiable {
-    let ref: String
-    let host: String
-    let sessionID: String
-    let bridgeID: String
-    let url: String
-    let cwd: String
-    let name: String
-    let status: String
-    /// With status "waiting": what it waits for, e.g. "permission prompt".
-    let waitingFor: String
-    /// What hosts it, e.g. "claude-desktop".
-    let entrypoint: String
-    /// The session file's own state word; `status` may be corrected from the conversation (AC-RCTERM).
-    let fileStatus: String
-    /// Started by a Claude project; nil = the engine could not tell (AC-ONEROW).
-    let project: Bool?
-    /// The agent that already runs this conversation; "" for almost every row (AC-ONEROW).
-    let copyOf: String
-    var id: String { bridgeID }
-
-    var hostName: String { host == "local" || host.isEmpty ? "This Mac" : host }
-    var folder: String { (cwd as NSString).lastPathComponent }
-    var shownName: String { name.isEmpty ? ref : name }
-    /// State name understood by StateIcon.
-    var iconState: String {
-        if status == "waiting" { return "waiting" }
-        return status == "busy" ? "working" : "idle"
-    }
-    var statusWord: String {
-        if !copyOf.isEmpty { return "Second copy" }
-        if status == "waiting" { return "Waiting for you" }
-        if status == "busy" { return "Working" }
-        if status == "shell" { return "Background task" }
-        return "Idle"
-    }
-
-    func matches(_ query: String) -> Bool {
-        let q: String = query.trimmingCharacters(in: .whitespaces).lowercased()
-        if q.isEmpty { return true }
-        let fields: [String] = [shownName, host, hostName, folder]
-        return fields.contains { (f: String) -> Bool in f.lowercased().contains(q) }
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case ref, host, url, cwd, name, status, entrypoint, project
-        case copyOf = "copy_of"
-        case sessionID = "session_id", bridgeID = "bridge_id", waitingFor = "waiting_for", fileStatus = "file_status"
-    }
-
-    init(from d: Decoder) throws {
-        let c = try d.container(keyedBy: CodingKeys.self)
-        ref = (try? c.decode(String.self, forKey: .ref)) ?? ""
-        host = (try? c.decode(String.self, forKey: .host)) ?? ""
-        bridgeID = (try? c.decode(String.self, forKey: .bridgeID)) ?? ""
-        url = (try? c.decode(String.self, forKey: .url)) ?? ""
-        cwd = (try? c.decode(String.self, forKey: .cwd)) ?? ""
-        name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        status = (try? c.decode(String.self, forKey: .status)) ?? ""
-        waitingFor = (try? c.decode(String.self, forKey: .waitingFor)) ?? ""
-        sessionID = (try? c.decode(String.self, forKey: .sessionID)) ?? ""
-        entrypoint = (try? c.decode(String.self, forKey: .entrypoint)) ?? ""
-        fileStatus = (try? c.decode(String.self, forKey: .fileStatus)) ?? ""
-        project = try? c.decode(Bool.self, forKey: .project)
-        copyOf = (try? c.decode(String.self, forKey: .copyOf)) ?? ""
-    }
-}
-
 struct Snapshot: Codable {
     let server: Bool
     let agents: [Agent]?
     let inbox: Int
     let budget: BudgetInfo?
-    let loose: [LooseSession]?
-    let remote: [RemoteSession]?
+    /// Conversations outside tade, merged by the engine (AC-ELSEWHERE). Missing or odd = none.
+    let elsewhere: [ElsewhereSession]?
 
-    enum CodingKeys: String, CodingKey { case server, agents, inbox, budget, loose, remote }
+    enum CodingKeys: String, CodingKey { case server, agents, inbox, budget, elsewhere }
 
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -313,8 +322,7 @@ struct Snapshot: Codable {
         agents = try c.decodeIfPresent([Agent].self, forKey: .agents)
         inbox = try c.decode(Int.self, forKey: .inbox)
         budget = try c.decodeIfPresent(BudgetInfo.self, forKey: .budget)
-        loose = try? c.decodeIfPresent([LooseSession].self, forKey: .loose)
-        remote = try? c.decodeIfPresent([RemoteSession].self, forKey: .remote)
+        elsewhere = try? c.decodeIfPresent([ElsewhereSession].self, forKey: .elsewhere)
     }
 }
 
@@ -325,13 +333,18 @@ enum Shell {
         var e = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()
         let extra = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        e["PATH"] = (extra + [(e["PATH"] ?? "")]).joined(separator: ":")
+        let own: [String] = [(e["PATH"] ?? "")]
+        // A test instance keeps its own PATH first, so that it runs its own programs.
+        e["PATH"] = (AppDefaults.isolated ? own + extra : extra + own).joined(separator: ":")
         if e["LANG"] == nil { e["LANG"] = "en_US.UTF-8" }
         e.removeValue(forKey: "TMUX")
         return e
     }()
 
     static let tadePath: String = {
+        // Only a test instance (own TADE_HOME or TADE_SOCKET) may name another engine.
+        if AppDefaults.isolated, let p = ProcessInfo.processInfo.environment["TADE_BIN"],
+           FileManager.default.isExecutableFile(atPath: p) { return p }
         let home = NSHomeDirectory()
         for p in ["\(home)/.local/bin/tade", "/usr/local/bin/tade", "/opt/homebrew/bin/tade"] {
             if FileManager.default.isExecutableFile(atPath: p) { return p }
@@ -420,6 +433,9 @@ struct AgentSig: Equatable {
     let pct: Int?
     let cents: Int?
     let worktree: String?
+    let server: Bool?
+    let children: Int?
+    let sessionID: String? // a /clear changes nothing else, and the line under the header waits for it (AC-MOVED)
 
     init(_ a: Agent) {
         name = a.name; agent = a.agent; role = a.role; model = a.model; state = a.state
@@ -428,13 +444,14 @@ struct AgentSig: Equatable {
         group = a.group; attention = a.attention; worktree = a.worktree
         pct = a.ctxPercent.map { Int($0.rounded()) }
         cents = a.ctx?.costValue.map { Int(($0 * 100).rounded()) }
+        server = a.server; children = a.children; sessionID = a.session_id
     }
 }
 
 // MARK: - Engine
 
 /// For screenshot/QA runs only. Reads TADE_DEBUG_OPEN (new|history|wall|palette|help|link|headless|message)
-/// and TADE_DEBUG_SELECT (agent name) from the environment. Does nothing when the variables are unset.
+/// and TADE_DEBUG_SELECT (agent name, or the ref of a conversation from elsewhere) from the environment. Does nothing when the variables are unset.
 enum DebugLaunch {
     private static let env = ProcessInfo.processInfo.environment
     static let open: String? = env["TADE_DEBUG_OPEN"]
@@ -445,52 +462,80 @@ enum DebugLaunch {
 
 final class Engine: ObservableObject {
     @Published var agents: [Agent] = []
+    /// Agents left out of the lists: not in `agents`, so not counted, jumped to or announced.
+    @Published var hiddenAgents: [Agent] = []
     @Published var server = false
     @Published var inbox = 0
     @Published var budget: BudgetInfo?
-    /// Claude sessions outside tmux (AC-PROTECT); published only when the visible set changes.
-    @Published var loose: [LooseSession] = []
-    /// Sessions started from Claude (AC-RC); published only when they change.
-    @Published var remote: [RemoteSession] = []
+    /// Conversations outside tade (AC-ELSEWHERE), hidden ones included; published only when they change.
+    @Published var elsewhere: [ElsewhereSession] = []
     /// False until the first snapshot arrives (drives the loading state).
     @Published var loaded = false
     @Published var selection: String? {
         didSet {
-            if selection != nil && selectedRemote != nil { selectedRemote = nil }
+            if selection != nil && selectedElsewhere != nil { selectedElsewhere = nil }
             if let n = selection, n != oldValue { refreshPrompt(n) }
         }
     }
-    /// Bridge ids of "From Claude" sessions with a move to Tade running (AC-RCTERM, AC-ONEROW).
-    @Published var takingOver: Set<String> = []
-    /// The "From Claude" session shown in the detail area (AC-RCTERM). Exclusive with `selection`.
-    /// Holds the last known row, so a session that leaves the list stays readable.
-    @Published var selectedRemote: RemoteSession? {
-        didSet { if selectedRemote != nil && selection != nil { selection = nil } }
+    /// The conversation from elsewhere shown in the detail area. Exclusive with `selection`.
+    /// Holds the last known row, so one that leaves the list stays readable.
+    @Published var selectedElsewhere: ElsewhereSession? {
+        didSet { if selectedElsewhere != nil && selection != nil { selection = nil } }
     }
+    /// Opening a row by a click puts the keyboard into its field (read by `DraftField`).
+    @Published var fieldFocusToken = 0
+    var fieldFocusPending = false
+    /// Text to put into an agent's input line without sending it (read by its terminal).
+    @Published var pendingInsert: PendingInsert?
+    /// TADE_DEBUG_SELECT may name a conversation from elsewhere.
+    private var debugElsewhere: String?
     /// Last prompt read from each agent that needs you (fetched once per transition / selection, never polled).
     @Published var prompts: [String: PromptInfo] = [:]
     /// Sidebar filters (AC40.4/5), persisted.
-    @Published var statusFilter = StatusFilter(rawValue: UserDefaults.standard.string(forKey: "statusFilter") ?? "") ?? .all {
-        didSet { UserDefaults.standard.set(statusFilter.rawValue, forKey: "statusFilter") }
+    @Published var statusFilter = StatusFilter(rawValue: AppDefaults.store.string(forKey: "statusFilter") ?? "") ?? .all {
+        didSet { AppDefaults.store.set(statusFilter.rawValue, forKey: "statusFilter") }
     }
-    @Published var hideIdle = UserDefaults.standard.bool(forKey: "hideIdle") {
-        didSet { UserDefaults.standard.set(hideIdle, forKey: "hideIdle") }
+    @Published var hideIdle = AppDefaults.store.bool(forKey: "hideIdle") {
+        didSet { AppDefaults.store.set(hideIdle, forKey: "hideIdle") }
     }
     /// "comfortable" | "compact"
-    @Published var density = UserDefaults.standard.string(forKey: "sidebarDensity") ?? "comfortable" {
-        didSet { UserDefaults.standard.set(density, forKey: "sidebarDensity") }
+    @Published var density = AppDefaults.store.string(forKey: "sidebarDensity") ?? "comfortable" {
+        didSet { AppDefaults.store.set(density, forKey: "sidebarDensity") }
     }
     /// ⌘J / reply-and-advance ask the terminal to take keyboard focus: `focusPending` is read once by the terminal view
     /// that mounts for the new selection; `focusToken` wakes an already-mounted terminal.
     @Published var focusToken = 0
     var focusPending = false
+    /// ⌘F: the sidebar's search field takes the keyboard.
+    @Published var findToken = 0
     @Published var toast: String?
     @Published var toastIsError = false
+    @Published var toastButton: ToastButton?
+    /// Counts the toasts, so that the timer of an earlier one does not take a later one away.
+    private var toastCount = 0
+    /// Rows that are being closed or deleted: dimmed, and not closed again, until they are gone.
+    @Published var closing: Set<String> = []
+    /// ⌘⌫ while the sidebar list has the keyboard.
+    private var closeKeys: Any?
     @Published var showNew = false
     /// Set by "New agent here" on a group; the New Agent sheet reads and clears it. host "" = This Mac.
     var newPrefill: (host: String, dir: String)?
     /// Sidebar project filter: a project group key ("<host label>/<project>"), shown as a removable chip.
     @Published var projectFilter: String?
+    /// The program chose a row (a move, "Show it", ⌘J, a notification): the sidebar opens its group and scrolls to it.
+    struct RevealRequest: Equatable {
+        let token: Int
+        let agent: String?
+        let elsewhere: String?
+    }
+    @Published private(set) var revealRequest: RevealRequest?
+    /// The token of the last request the sidebar has carried out.
+    var revealHandled = 0
+    func reveal(agent: String) { requestReveal(agent: agent, elsewhere: nil) }
+    func reveal(elsewhere: String) { requestReveal(agent: nil, elsewhere: elsewhere) }
+    private func requestReveal(agent: String?, elsewhere: String?) {
+        revealRequest = RevealRequest(token: (revealRequest?.token ?? 0) + 1, agent: agent, elsewhere: elsewhere)
+    }
     /// Name printed by `tade new`; selected + focused as soon as an agent with that name (or "<host>/<name>") appears.
     private var pendingSelect: String?
     func selectWhenAppears(_ name: String) {
@@ -518,19 +563,21 @@ final class Engine: ObservableObject {
     @Published var showWall = false { didSet { if !showWall { MemRelief.run() } } }
     @Published var showPalette = false
     @Published var showHistory = false
+    /// What Past conversations searches for when it opens next ("" = nothing).
+    var historyQuery = ""
     @Published var showMessage = false
     @Published var usage: UsageTotals?
-    @Published var notifyEnabled: Bool = (UserDefaults.standard.object(forKey: "notify") as? Bool) ?? true {
-        didSet { UserDefaults.standard.set(notifyEnabled, forKey: "notify") }
+    @Published var notifyEnabled: Bool = (AppDefaults.store.object(forKey: "notify") as? Bool) ?? true {
+        didSet { AppDefaults.store.set(notifyEnabled, forKey: "notify") }
     }
     @Published var hosts: [String] = []
     /// Sidebar order: busiest context window first.
-    @Published var sortByContext = UserDefaults.standard.bool(forKey: "sortByContext") {
-        didSet { UserDefaults.standard.set(sortByContext, forKey: "sortByContext") }
+    @Published var sortByContext = AppDefaults.store.bool(forKey: "sortByContext") {
+        didSet { AppDefaults.store.set(sortByContext, forKey: "sortByContext") }
     }
-    @Published var showAll = UserDefaults.standard.bool(forKey: "showAll") {
+    @Published var showAll = AppDefaults.store.bool(forKey: "showAll") {
         didSet {
-            UserDefaults.standard.set(showAll, forKey: "showAll")
+            AppDefaults.store.set(showAll, forKey: "showAll")
             watch?.terminate() // restarts with the new flag
         }
     }
@@ -554,22 +601,30 @@ final class Engine: ObservableObject {
     private var appActive = true
     private var obs: [NSObjectProtocol] = []
     private var lastStates: [String: String] = [:]
-    private var remoteStates: [String: String] = [:]  // bridge id → status in the previous snapshot
+    private var elsewhereStates: [String: String] = [:]  // conversation id → status in the previous snapshot
     private var seeded = false
     private var ctxHigh = Set<String>() // agents currently above 80% context (alert once per crossing)
 
     init() {
         Notifier.shared.onSelect = { [weak self] name in
             self?.selection = name
+            self?.reveal(agent: name)
             NSApp.activate(ignoringOtherApps: true)
             NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
         }
-        Notifier.shared.onSelectRemote = { [weak self] id in
-            if let r = self?.remote.first(where: { $0.bridgeID == id }) { self?.selectedRemote = r }
+        Notifier.shared.onSelectElsewhere = { [weak self] id in
+            if let s = self?.elsewhere.first(where: { $0.id == id }) {
+                self?.openElsewhere(s, focus: true)
+                self?.reveal(elsewhere: s.id)
+            }
             NSApp.activate(ignoringOtherApps: true)
             NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
         }
         Notifier.shared.start()
+        closeKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] (event: NSEvent) -> NSEvent? in
+            let taken: Bool = MainActor.assumeIsolated { self?.closeKey(event) ?? false }
+            return taken ? nil : event
+        }
         MemRelief.scheduleLaunchSweeps()
         refreshUsage()
         appActive = NSApp?.isActive ?? true
@@ -598,10 +653,10 @@ final class Engine: ObservableObject {
             DispatchQueue.main.async { self.startWatch() }
         }
         loadHosts()
-        if !UserDefaults.standard.bool(forKey: "onboarded") && DebugLaunch.allowsOnboarding {
+        if !AppDefaults.store.bool(forKey: "onboarded") && DebugLaunch.allowsOnboarding {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.showHelp = true }
         }
-        if let n = DebugLaunch.select { pendingSelect = n }
+        if let n = DebugLaunch.select { pendingSelect = n; debugElsewhere = n }
         if let o = DebugLaunch.open {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.debugOpen(o) }
         }
@@ -651,7 +706,7 @@ final class Engine: ObservableObject {
     func tree(query: String) -> AgentTree {
         if let t = cachedTree, let k = cachedTreeKey, k.rev == agentsRev, k.query == query, k.sort == sortByContext,
            k.filter == statusFilter, k.hide == hideIdle, k.project == projectFilter { return t }
-        let t = AgentTree(agents: agents, query: query, sortByContext: sortByContext, filter: statusFilter, hideIdle: hideIdle, project: projectFilter)
+        let t = AgentTree(agents: agents.filter { !$0.isServer }, query: query, sortByContext: sortByContext, filter: statusFilter, hideIdle: hideIdle, project: projectFilter)
         cachedTree = t
         cachedTreeKey = (agentsRev, query, sortByContext, statusFilter, hideIdle, projectFilter)
         return t
@@ -670,14 +725,19 @@ final class Engine: ObservableObject {
     }
 
     var selected: Agent? { agents.first { $0.name == selection } }
-    var waiting: [Agent] { agents.filter { $0.needsYou } }
-    var workingCount: Int { agents.filter { $0.state == "working" }.count }
+    var waiting: [Agent] { agents.filter { $0.needsYou && !$0.isServer } }
+    /// Conversations from elsewhere that are not hidden (AC-ELSEWHERE).
+    var listedElsewhere: [ElsewhereSession] { elsewhere.filter { !$0.hidden } }
+    var waitingElsewhere: [ElsewhereSession] { listedElsewhere.filter { $0.waiting } }
+    var workingCount: Int {
+        agents.filter { $0.state == "working" && !$0.isServer }.count + listedElsewhere.filter { $0.isWorking }.count
+    }
 
     // MARK: watch stream
 
     func startWatch() {
         seeded = false // a restarted stream must not alert for what already existed
-        remoteStates = [:]
+        elsewhereStates = [:]
         let p = Process()
         p.executableURL = URL(fileURLWithPath: Shell.tadePath)
         p.arguments = (showAll ? ["watch", "--all"] : ["watch"]) + ["--interval", appActive ? "2" : "10"]
@@ -731,16 +791,26 @@ final class Engine: ObservableObject {
         if server != s.server { server = s.server }
         if inbox != s.inbox { inbox = s.inbox }
         if s.budget != budget { budget = s.budget }
-        let nextLoose = (s.loose ?? []).filter { !$0.ref.isEmpty }
-        if nextLoose != loose { loose = nextLoose; MemRelief.soon() }
-        let nextRemote: [RemoteSession] = (s.remote ?? []).filter { !$0.bridgeID.isEmpty }
-        if nextRemote != remote { remote = nextRemote; MemRelief.soon() }
-        if let sel = selectedRemote, let fresh = nextRemote.first(where: { $0.bridgeID == sel.bridgeID }), fresh != sel {
-            selectedRemote = fresh
+        let nextElsewhere: [ElsewhereSession] = (s.elsewhere ?? []).filter { !$0.ref.isEmpty }
+        if nextElsewhere != elsewhere { elsewhere = nextElsewhere; MemRelief.soon() }
+        if let sel = selectedElsewhere, let fresh = nextElsewhere.first(where: { $0.id == sel.id }), fresh != sel {
+            selectedElsewhere = fresh
         }
-        notifyRemote(nextRemote)
+        if let ref = debugElsewhere, let found = nextElsewhere.first(where: { $0.ref == ref || $0.id == ref }) {
+            debugElsewhere = nil
+            pendingSelect = nil
+            openElsewhere(found, focus: true)
+        }
+        notifyElsewhere(nextElsewhere)
         if !loaded { loaded = true }
-        let next = (s.agents ?? []).filter { !$0.hidden }
+        let listed: [Agent] = (s.agents ?? []).filter { !$0.isHelper }
+        if !closing.isEmpty { // a row that is gone is no longer dimmed
+            let present: Set<String> = Set(listed.map(\.name)).union(nextElsewhere.map(\.id))
+            if !closing.isSubset(of: present) { closing.formIntersection(present) }
+        }
+        let next: [Agent] = listed.filter { $0.hidden != true }
+        let nowHidden: [Agent] = listed.filter { $0.hidden == true }
+        if nowHidden.map(\.name) != hiddenAgents.map(\.name) { hiddenAgents = nowHidden }
         notifyTransitions(next)
         syncPrompts(next)
         let nextSigs = next.map(AgentSig.init)
@@ -780,21 +850,21 @@ final class Engine: ObservableObject {
         seeded = true
     }
 
-    /// One alert when a listed session started from Claude turns waiting. A session that is already waiting when it
-    /// is first seen (at launch, or a host that answers later) does not alert.
-    private func notifyRemote(_ next: [RemoteSession]) {
+    /// One alert when a listed conversation from elsewhere turns waiting. One that is already waiting when it is
+    /// first seen (at launch, or a host that answers later) does not alert. Hidden ones never do.
+    private func notifyElsewhere(_ next: [ElsewhereSession]) {
         var states: [String: String] = [:]
-        for r in next {
-            states[r.bridgeID] = r.status
-            guard r.status == "waiting", let before = remoteStates[r.bridgeID], before != "waiting" else { continue }
-            let title: String = "\(r.shownName) needs you"
+        for s in next {
+            states[s.id] = s.status
+            guard !s.hidden, s.waiting, let before = elsewhereStates[s.id], before != "waiting" else { continue }
+            let title: String = "\(s.shownName) needs you"
             Engine.announce(title)
-            let watching: Bool = NSApp.isActive && selectedRemote?.bridgeID == r.bridgeID
+            let watching: Bool = NSApp.isActive && selectedElsewhere?.id == s.id
             if notifyEnabled && !watching {
-                Notifier.shared.postRemote(title: title, body: r.hostName + " · " + r.folder, bridgeID: r.bridgeID)
+                Notifier.shared.postElsewhere(title: title, body: s.hostName + " · " + s.folder, id: s.id)
             }
         }
-        remoteStates = states
+        elsewhereStates = states
     }
 
     /// One alert each time an agent's context crosses 80% (re-armed after it drops below 75%).
@@ -878,6 +948,7 @@ final class Engine: ObservableObject {
     func select(_ name: String, focus: Bool) {
         if focus { focusPending = true; focusToken += 1; resumeTerminal() }
         selection = name
+        reveal(agent: name)
     }
 
     // MARK: actions
@@ -923,20 +994,238 @@ final class Engine: ObservableObject {
         }
     }
 
-    func flash(_ s: String, error: Bool = false, seconds: Double = 4) {
+    func flash(_ s: String, error: Bool = false, seconds: Double = 4, button: ToastButton? = nil) {
+        toastCount += 1
+        let mine: Int = toastCount
+        toastButton = button
         toast = s
         toastIsError = error
         Engine.announce(s)
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            if self?.toast == s { self?.toast = nil }
+            if self?.toastCount == mine { self?.toast = nil; self?.toastButton = nil }
         }
+    }
+
+    /// Nothing happens for a toast that is already gone or replaced.
+    func press(_ button: ToastButton) {
+        guard toast != nil, toastButton?.id == button.id else { return }
+        toast = nil
+        toastButton = nil
+        button.action()
     }
 
     func type(_ text: String, into a: Agent) { run(["type", a.name, text], ok: "Sent to \(a.displayName)") }
     func message(_ text: String, to a: Agent) { run(["send", a.name, text], ok: "Message → \(a.displayName)") }
     func key(_ k: String, to a: Agent) { run(["key", a.name, k]) }
-    func kill(_ a: Agent) { run(["kill", a.name], ok: "Stopped \(a.displayName)") }
     func pin(_ a: Agent) { run(["pin", a.name]) }
+
+    func unhide(_ a: Agent) { run(["unhide", a.name], ok: "Showing \(a.displayName)") }
+
+    // MARK: close and delete (AC-CLOSE)
+
+    /// "Close" (for a connection "Disconnect…"): the engine says whether to ask, and words the question.
+    @MainActor func close(_ a: Agent) { close(CloseTarget(a), button: a.isServer ? "Disconnect" : "Close") }
+    @MainActor func close(_ s: ElsewhereSession) { close(CloseTarget(s), button: "Close") }
+
+    @MainActor private func close(_ target: CloseTarget, button: String) {
+        if closing.contains(target.key) { return }
+        closing.insert(target.key)
+        runResult(["close", target.ref, "--json"]) { (ok: Bool, out: String) in
+            Task { @MainActor in
+                guard ok, let asked = EngineQuestion.parse(out) else {
+                    self.refused(target, out)
+                    return
+                }
+                var args: [String] = ["close", target.ref, "--yes", "--json"]
+                if asked.ask == true {
+                    guard EngineQuestion.confirm(asked.question ?? "", after: asked.name ?? "", button: button) else {
+                        self.closing.remove(target.key)
+                        return
+                    }
+                    // --pid says the question was answered (0 = no process): without it the engine refuses to go on
+                    // when there is something to ask.
+                    args += ["--pid", String(asked.pid ?? 0)]
+                }
+                self.runResult(args) { (closed: Bool, answer: String) in
+                    Task { @MainActor in
+                        guard closed, let done = ActionDone.parse(answer), done.done else {
+                            self.refused(target, answer)
+                            return
+                        }
+                        self.closed(target, name: asked.name ?? "", done: done)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor private func refused(_ target: CloseTarget, _ output: String) {
+        closing.remove(target.key)
+        flash(output.trimmingCharacters(in: .whitespacesAndNewlines), error: true, seconds: 8)
+    }
+
+    /// The row is closed or deleted: the start page shows when it was selected, and nothing else is opened.
+    @MainActor private func leave(_ target: CloseTarget, sessionID: String) {
+        if selection == target.key { selection = nil }
+        if let s = selectedElsewhere, s.id == target.key || (!sessionID.isEmpty && s.sessionID == sessionID) {
+            selectedElsewhere = nil
+        }
+        // Should the row stay for a reason of its own, it does not stay dimmed for ever.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.closing.remove(target.key) }
+    }
+
+    @MainActor private func closed(_ target: CloseTarget, name: String, done: ActionDone) {
+        let moved: MoveRecord? = MoveReminders.shared.items[target.ref]
+        MoveReminders.shared.forget(target.ref)
+        let session: String = done.session_id ?? ""
+        leave(target, sessionID: session)
+        var button: ToastButton?
+        if done.undo == true && !session.isEmpty && !name.isEmpty {
+            let host: String = done.host ?? ""
+            button = ToastButton(title: "Undo") { [weak self] in
+                Task { @MainActor in self?.reopen(session, host: host, name: name, key: target.key, moved: moved) }
+            }
+        }
+        flash(done.message, seconds: 10, button: button)
+    }
+
+    /// Undo: the same conversation again, under the same name, and selected.
+    @MainActor private func reopen(_ session: String, host: String, name: String, key: String, moved: MoveRecord?) {
+        closing.remove(key)
+        var args: [String] = ["history", "resume", session]
+        if !host.isEmpty && host != "local" && host != "This Mac" { args += ["--host", host] }
+        args += ["--name", name]
+        runResult(args) { (ok: Bool, out: String) in
+            Task { @MainActor in
+                let text: String = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard ok, let agent = text.split(whereSeparator: \.isNewline).last.map(String.init) else {
+                    self.flash(text.isEmpty ? "Could not open it again" : text, error: true, seconds: 8)
+                    return
+                }
+                if let moved { MoveReminders.shared.add(agent: agent, moved) }
+                self.selectWhenAppears(agent)
+            }
+        }
+    }
+
+    /// "Delete conversation…": always asks. `finished` gets the engine's words ("" after Cancel); without it they
+    /// are shown in a toast.
+    @MainActor func delete(_ target: CloseTarget, finished: ((Bool, String) -> Void)? = nil) {
+        if !target.key.isEmpty {
+            if closing.contains(target.key) { finished?(false, ""); return }
+            closing.insert(target.key)
+        }
+        var base: [String] = ["delete", target.ref]
+        if !target.host.isEmpty { base += ["--host", target.host] }
+        let fail: @MainActor (String) -> Void = { (out: String) in
+            let why: String = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.closing.remove(target.key)
+            if let finished { finished(false, why) } else { self.flash(why, error: true, seconds: 8) }
+        }
+        runResult(base + ["--json"]) { (ok: Bool, out: String) in
+            Task { @MainActor in
+                guard ok, let asked = EngineQuestion.parse(out), let question = asked.question else {
+                    fail(out)
+                    return
+                }
+                guard EngineQuestion.confirm(question, after: asked.title ?? "", button: "Move to Trash") else {
+                    self.closing.remove(target.key)
+                    finished?(false, "")
+                    return
+                }
+                // --pid says the question was answered; 0 = no process.
+                let args: [String] = base + ["--yes", "--json", "--pid", String(asked.pid ?? 0)]
+                self.runResult(args) { (deleted: Bool, answer: String) in
+                    Task { @MainActor in
+                        guard deleted, let done = ActionDone.parse(answer), done.done else {
+                            fail(answer)
+                            return
+                        }
+                        if !target.key.isEmpty { MoveReminders.shared.forget(target.key) }
+                        self.leave(target, sessionID: done.session_id ?? "")
+                        self.flash(done.message, seconds: 10)
+                        finished?(true, done.message)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The selected row, for the menu bar and ⌘⌫. A view-only conversation can be neither closed nor deleted.
+    var canCloseSelected: Bool {
+        if let s = selectedElsewhere { return !s.inProjects }
+        return selected != nil
+    }
+    var selectedIsConnection: Bool { selectedElsewhere == nil && selected?.isServer == true }
+    var canDeleteSelected: Bool {
+        if let s = selectedElsewhere { return !s.inProjects && s.kindWord == "claude" }
+        return selected?.canDelete == true
+    }
+
+    @MainActor func closeSelected() {
+        if let s = selectedElsewhere {
+            if !s.inProjects { close(s) }
+        } else if let a = selected {
+            close(a)
+        }
+    }
+
+    @MainActor func deleteSelected() {
+        if !canDeleteSelected { return }
+        if let s = selectedElsewhere {
+            delete(CloseTarget(s))
+        } else if let a = selected {
+            delete(CloseTarget(a))
+        }
+    }
+
+    /// ⌘⌫ closes the selected row only while the sidebar list has the keyboard: in a terminal or a field it stays
+    /// theirs. A connection has no Close.
+    @MainActor private func closeKey(_ event: NSEvent) -> Bool {
+        let held: NSEvent.ModifierFlags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard event.keyCode == 51, held == .command, !event.isARepeat, NSApp.modalWindow == nil,
+              let w = event.window, w.sheetParent == nil, w.attachedSheet == nil, w.firstResponder is NSTableView,
+              canCloseSelected, !selectedIsConnection else { return false }
+        closeSelected()
+        return true
+    }
+
+    // MARK: conversations from elsewhere (AC-ELSEWHERE)
+
+    /// Show a conversation; with `focus` (a click, not the arrow keys) its field takes the keyboard.
+    func openElsewhere(_ s: ElsewhereSession, focus: Bool) {
+        fieldFocusPending = focus // nothing left over for a later field
+        if focus {
+            // Another conversation gets a new field, which takes the keyboard as it appears. A token here would reach
+            // the old field first, and it would use it up.
+            if selectedElsewhere?.id == s.id { fieldFocusToken += 1 }
+            resumeTerminal()
+        }
+        selectedElsewhere = s
+    }
+
+    /// "Remove from list": a view-only conversation keeps running; "Hidden" brings it back.
+    func hide(_ s: ElsewhereSession) { run(["hide", s.ref], ok: "Removed \(s.shownName) from the list. It keeps running.") }
+    func unhide(_ s: ElsewhereSession) { run(["unhide", s.ref], ok: "Showing \(s.shownName)") }
+
+    func showWindow(_ s: ElsewhereSession) {
+        var args: [String] = ["focus", s.ref]
+        if !s.isLocal { args += ["--host", s.host] }
+        run(args)
+    }
+
+    func openProject(_ s: ElsewhereSession) {
+        if let url = s.projectLink { NSWorkspace.shared.open(url) }
+    }
+
+    func openInBrowser(_ s: ElsewhereSession) {
+        if let url = s.webURL { NSWorkspace.shared.open(url) }
+    }
+
+    /// Put text into an agent's input line, without sending it.
+    func insert(_ text: String, into agent: String) {
+        pendingInsert = PendingInsert(id: (pendingInsert?.id ?? 0) + 1, agent: agent, text: text)
+    }
 
     func openInTerminal(_ a: Agent) {
         let cmd = "\(Shell.tadePath) show '\(a.name)' --focus; exec \(Shell.tadePath)"

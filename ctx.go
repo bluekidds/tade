@@ -67,6 +67,9 @@ type Ctx struct {
 	// CostNote: short caveat for the number ("since resume only"); CostRule: which cost-policy rule fired (--debug).
 	CostNote string `json:"cost_note,omitempty"`
 	CostRule string `json:"-"`
+	// RCPids: for a `claude remote-control` pane, the pids of the claude processes under the server
+	// (space separated). Kept in the pane cache for `tade agents`; not part of any output (AC-LINKSTOP).
+	RCPids string `json:"rc_pids,omitempty"`
 }
 
 // roundedCost returns c with Cost rounded to cents (JSON output only: 319.97, not 319.97007909999996).
@@ -133,6 +136,9 @@ func (f slFields) any() bool {
 // Every field is read independently, so ordering, separators, bars, case and a 2-line wrap don't matter.
 func parseStatusline(text string) slFields {
 	f := slFields{-1, -1, -1, -1, -1, nil}
+	if !strings.ContainsAny(text, "%$") {
+		return f // every field needs one of them: spare the regexps (AC-PUSH: this runs on each capture)
+	}
 	var ls []string
 	for _, l := range strings.Split(text, "\n") {
 		if c := cleanScreenLine(l); strings.TrimSpace(c) != "" {
@@ -195,6 +201,9 @@ func parseScreenCtx(kind, text string) Ctx {
 		}
 	}
 	t := tail(text, 6)
+	if !strings.Contains(t, "%") && !strings.Contains(strings.ToLower(t), "tokens") {
+		return c // nothing below can match
+	}
 	pctLine := ""
 	if m := reCtxLeft().FindStringSubmatch(t); m != nil {
 		c.Pct, c.Source = 100-atof(m[1]), "screen"
@@ -610,7 +619,9 @@ type ctxReq struct {
 
 // ctxMeta says how a transcript was matched (for `tade ctx --debug` and the "transcript?" marker).
 type ctxMeta struct {
+	RCPids string // pids under a remote-control server (AC-LINKSTOP)
 	How    string // session | resume | cwd | remote-control | ""
+	Cur    string // the conversation the session file of the pane's claude names now (AC-MOVED)
 	PID    string
 	SID    string
 	Path   string
@@ -655,15 +666,17 @@ const claudePreAwk = `function iso(t,  d,s,z,era,doe,yoe,y,doy,mp,dd,m){ d=int(t
 function slurp(f,  t,l){ t=""; while ((getline l < f) > 0) t=t " " l; close(f); return t }
 BEGIN{ nr=split(roots,R," "); while ((getline l < etf) > 0) { nf=split(l,x," "); if (nf==2 && x[2] ~ /^[0-9:-]+$/) E[x[1]]=x[2] } close(etf) }
 { P[$1]=$2; a=$0; sub(/^ *[0-9]+ +[0-9]+ +/,"",a); A[$1]=a }
+function claude(a,  f,b){ f=a; sub(/ .*/,"",f); b=f; sub(/.*\//,"",b); return b=="claude" || b=="claude.exe" || index(a,"claude-code/cli.js") || index(a,"@anthropic-ai/claude-code") }
+function under(k,top,  i){ for (i=0; i<30 && (k in P); i++) { k=P[k]; if (k==top) return 1 } return 0 }
 END{ for (ri=1; ri<=nr; ri++) { root=R[ri]; delete D; D[root]=1
   for (i=0;i<30;i++) { ch=0; for (k in P) if (!(k in D) && (P[k] in D)) { D[k]=1; ch=1 } if (!ch) break }
   m=0; delete L; for (k in D) if (k in A) { v=k+0; j=++m; while (j>1 && L[j-1]>v) { L[j]=L[j-1]; j-- } L[j]=v }
   for (j=1;j<=m;j++) { pid=L[j]; a=A[pid]
     if (index(a,"bg-spare") || index(a," --print") || index(a," -p ") || (length(a)>=3 && substr(a,length(a)-2)==" -p")) continue
-    first=a; sub(/ .*/,"",first); base=first; sub(/.*\//,"",base)
-    if (!(base=="claude" || base=="claude.exe" || index(a,"claude-code/cli.js") || index(a,"@anthropic-ai/claude-code"))) continue
-    if (index(a," remote-control")) { print root "\t" pid "\tRC\t-\t-\t-"; continue }
-    how="session"; sid=""; t=slurp(cfg "/sessions/" pid ".json")
+    if (!claude(a)) continue
+    if (index(a," remote-control")) { kids=""; for (y=1;y<=m;y++) if (under(L[y],pid) && claude(A[L[y]])) kids=kids (kids=="" ? "" : " ") L[y]
+      print root "\t" pid "\tRC\t" (kids=="" ? "-" : kids) "\t-\t-"; continue }
+    how="session"; sid=""; t=slurp(sess "/" pid ".json")
     if (match(t,/"sessionId" *: *"[^"]+"/)) { sid=substr(t,RSTART,RLENGTH); sub(/^"sessionId" *: *"/,"",sid); sub(/"$/,"",sid) }
     if (sid=="") { how="resume"; if (match(a,/(--resume|--session-id| -r)[ =][0-9a-fA-F-]+/)) { x2=substr(a,RSTART,RLENGTH); sub(/^(--resume|--session-id| -r)[ =]/,"",x2); if (length(x2)==36) sid=x2 } }
     if (sid=="") continue
@@ -706,7 +719,7 @@ func ctxScriptOpt(reqs []ctxReq, o ctxOpts) string {
 	// bg-spare daemons and --print/-p processes are never attributed to a pane; a pane running
 	// "claude remote-control" (server mode) reports "remote-control" and never falls back to the cwd.
 	b.WriteString("PS=$(ps -axo pid=,ppid=,args= 2>/dev/null)\n")
-	b.WriteString("CFG=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"\n")
+	b.WriteString("CFG=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"\nSESS=\"${TADE_CLAUDE_SESSIONS:-$CFG/sessions}\"\n")
 	b.WriteString("AWKP='" + ctxAwk + "'\n")
 	b.WriteString("CAWK='" + ctxCostAwk + "'\n")
 	// context/compaction: only the tail of the transcript (the last usage is at the end); cost is accumulated by costscan
@@ -721,13 +734,14 @@ case "$r" in *"#L"*) printf '%s\n' "$r";; *) tail -c 1000000 "$1" | grep -E '"us
 	if len(croots) > 0 {
 		b.WriteString("PREAWK='" + claudePreAwk + "'\n")
 		b.WriteString("[ \"$COST\" = 1 ] && ps -axo pid=,etime= 2>/dev/null > \"$CRES.et\"\n")
-		fmt.Fprintf(&b, "printf '%%s\\n' \"$PS\" | awk -v roots=%s -v cfg=\"$CFG\" -v now=\"$NOWS\" -v etf=\"$CRES.et\" \"$PREAWK\" > \"$CRES\"\n", shellQuote(strings.Join(croots, " ")))
+		fmt.Fprintf(&b, "printf '%%s\\n' \"$PS\" | awk -v roots=%s -v sess=\"$SESS\" -v now=\"$NOWS\" -v etf=\"$CRES.et\" \"$PREAWK\" > \"$CRES\"\n", shellQuote(strings.Join(croots, " ")))
 	}
-	b.WriteString(`c_claude() { root="$2"; dir="$1"; found=""; rc=""
+	b.WriteString(`c_claude() { root="$2"; dir="$1"; found=""; rc=""; kids=""; said=""
 if [ -n "$root" ] && [ "$root" != 0 ]; then
 while IFS="$TAB" read -r r pid how sid S SISO; do
 [ "$r" = "$root" ] || continue
-[ "$how" = RC ] && { rc=$pid; continue; }
+[ "$how" = RC ] && { [ -n "$rc" ] || { rc=$pid; kids=$sid; }; continue; }
+[ "$how" = session ] && [ -z "$said$rc" ] && { echo "@@SID $sid"; said=1; }
 [ "$S" = - ] && { S=""; SISO=""; }
 for f in "$CFG"/projects/*/"$sid".jsonl; do
 [ -f "$f" ] || continue
@@ -737,7 +751,7 @@ done
 done < "$CRES"
 fi
 [ -n "$found" ] && return 0
-[ -n "$rc" ] && { echo "@@SRC remote-control $rc - -"; return 0; }
+[ -n "$rc" ] && { echo "@@SRC remote-control $rc - -"; [ "$kids" = - ] || echo "@@RC $kids"; return 0; }
 enc=$(printf %s "$dir" | sed 's/[^A-Za-z0-9]/-/g'); f=$(ls -t "$CFG/projects/$enc"/*.jsonl 2>/dev/null | head -n 1)
 [ -n "$f" ] && { echo "@@SRC cwd - - $f"; reduce "$f"; }; return 0; }
 `)
@@ -798,7 +812,7 @@ func parseCtxOutputCost(out string, reqs []ctxReq, host string, cc *costCache, c
 			switch {
 			case m.How == "remote-control":
 				c = naCtx()
-				c.Source = "remote-control"
+				c.Source, c.RCPids = "remote-control", m.RCPids
 			case m.How == "cwd" && c.Source == "transcript":
 				c.Source = "transcript?" // several sessions may share this cwd: not certain it is this one
 				c.Cost, c.CostSrc = -1, ""
@@ -829,11 +843,21 @@ func parseCtxOutputCost(out string, reqs []ctxReq, host string, cc *costCache, c
 		if strings.HasPrefix(l, "@@SRC ") {
 			f := strings.SplitN(l[6:], " ", 4)
 			if len(f) == 4 {
-				m = ctxMeta{How: f[0], PID: f[1], SID: f[2], Path: f[3]}
+				m = ctxMeta{How: f[0], PID: f[1], SID: f[2], Path: f[3], Cur: m.Cur}
+			}
+			continue
+		}
+		if s, ok := strings.CutPrefix(l, "@@SID "); ok {
+			if s = strings.TrimSpace(s); sessIDRe().MatchString(s) {
+				m.Cur = s
 			}
 			continue
 		}
 		if m.parseMetaLine(l) {
+			continue
+		}
+		if strings.HasPrefix(l, "@@RC ") {
+			m.RCPids = strings.TrimSpace(l[5:])
 			continue
 		}
 		if strings.HasPrefix(l, "@@START ") {
@@ -863,9 +887,11 @@ type ctxMgr struct {
 	mu        sync.Mutex
 	tr        map[string]Ctx
 	meta      map[string]ctxMeta
-	cal       map[string]calib // model -> window derived from statusline pct vs transcript tokens
+	cur       map[string]string // paneCacheKey -> the conversation of its session file; a restarted pane starts empty
+	cal       map[string]calib  // model -> window derived from statusline pct vs transcript tokens
 	last      map[string]time.Time
 	busy      map[string]bool
+	tried     map[string]bool      // paneCacheKey -> its first read is over, with or without a result (see Tracker.Known)
 	agyListed map[string]time.Time // pane key -> when its agy conversation db was last picked from the full listing
 	rush      map[string]bool      // host -> re-read on the next poll, bypassing ctxEvery once (a /compact awaits its first reply, or cost is still catching up)
 	// transcript cost accumulation (see cost.go)
@@ -873,13 +899,16 @@ type ctxMgr struct {
 	lastCost  map[string]time.Time
 	lastBig   time.Time // last write of each cache file (see saveLocked)
 	lastSmall time.Time
-	persist   string        // cache file; "" = in memory only
-	noCost    bool          // never scan transcripts for cost (`tade agents`): cost comes from the cache only
-	fresh     time.Duration // >0 (`tade agents`): a host whose panes all have a cached read younger than this is not read at all
+	persist   string                   // cache file; "" = in memory only
+	scanned   map[string]time.Time     // pane key -> start of its last successful read
+	wait      map[string]time.Duration // pane key -> pause before reading it again although its screen is the same (AC-PUSH13)
+	gen       int                      // counts finished reads
+	noCost    bool                     // never scan transcripts for cost (`tade agents`): cost comes from the cache only
+	fresh     time.Duration            // >0 (`tade agents`): a host whose panes all have a cached read younger than this is not read at all
 }
 
 func newCtxMgr() *ctxMgr {
-	return &ctxMgr{tr: map[string]Ctx{}, meta: map[string]ctxMeta{}, cal: map[string]calib{}, last: map[string]time.Time{}, busy: map[string]bool{}, agyListed: map[string]time.Time{}, rush: map[string]bool{}, cc: newCostCache(), lastCost: map[string]time.Time{}}
+	return &ctxMgr{tr: map[string]Ctx{}, meta: map[string]ctxMeta{}, cur: map[string]string{}, cal: map[string]calib{}, last: map[string]time.Time{}, busy: map[string]bool{}, agyListed: map[string]time.Time{}, tried: map[string]bool{}, rush: map[string]bool{}, cc: newCostCache(), lastCost: map[string]time.Time{}, scanned: map[string]time.Time{}, wait: map[string]time.Duration{}}
 }
 
 // usePersistentCache loads ~/.tade/ctxcache.json and keeps it updated, so a one-shot `tade ctx`
@@ -901,6 +930,45 @@ func (m *ctxMgr) anyPending() bool {
 		}
 	}
 	return false
+}
+
+// scanSettle: a transcript line may land a moment after the screen shows it. rescanAfter keeps the
+// conversation's "last seen" fresh enough that prune does not drop it.
+const (
+	scanSettle  = 2 * time.Second
+	rescanAfter = 12 * time.Hour
+	// waitFirst and waitMax: the pauses before a pane that showed no transcript (or no cost yet) is read again.
+	// The first is costEvery: no earlier read would look at the cost.
+	waitFirst = costEvery
+	waitMax   = 2 * time.Minute
+)
+
+// unchanged reports whether a pane needs no new read: it was read after its screen last changed, and either
+// that read was complete or its pause (AC-PUSH13) is not over. The cached entry is then still true, so its time
+// of reading moves on for `tade agents`.
+func (m *ctxMgr) unchanged(p Pane, changed, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at, ok := m.scanned[p.key()]
+	if !ok || changed.IsZero() || at.Before(changed.Add(scanSettle)) {
+		delete(m.wait, p.key()) // the screen changed: the pauses start over
+		return false
+	}
+	limit := rescanAfter
+	if w := m.wait[p.key()]; w > 0 {
+		limit = w
+	}
+	// a connection's screen need not change when a conversation starts or ends through it (AC-LINKSTOP)
+	if now.Sub(at) >= limit || m.tr[p.key()].CostPending || m.tr[p.key()].Source == "remote-control" {
+		return false
+	}
+	if e := m.cc.Panes[paneCacheKey(p)]; e != nil {
+		e.At = now.Unix()
+		if now.Unix()-e.stored >= int64(agentsFresh/2/time.Second) {
+			m.cc.smallDirty = true
+		}
+	}
+	return true
 }
 
 // calib is a self-calibrated window; the sample with the highest pct wins (rounding error shrinks).
@@ -967,7 +1035,8 @@ func (m *ctxMgr) fetch(host string, ps []Pane) {
 		if all {
 			for _, p := range ps {
 				e := m.cc.Panes[paneCacheKey(p)]
-				m.tr[p.key()] = e.Tr
+				m.tr[p.key()], m.tried[paneCacheKey(p)] = e.Tr, true
+				m.cur[paneCacheKey(p)] = e.Cur
 				if e.Sid != "" && m.meta[p.key()].Path == "" {
 					m.meta[p.key()] = ctxMeta{How: "session", Path: e.Sid + ".jsonl"}
 				}
@@ -1007,12 +1076,17 @@ func (m *ctxMgr) fetch(host string, ps []Pane) {
 	}
 	m.mu.Unlock()
 	t0 := time.Now()
+	pushLog("ctxscan %s %d", hostKey(host), len(ps))
 	out, err := runOn(host, "sh -c "+shellQuote(ctxScriptOpt(reqs, opts)))
 	trace("script on "+hostKey(host)+fmt.Sprintf(" (%d panes, cost=%v, %d agy hints, %d bytes out)", len(ps), costRun, len(opts.AgyHints), len(out)), t0)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.busy[host] = false
 	m.rush[host] = false
+	m.gen++
+	for _, p := range ps {
+		m.tried[paneCacheKey(p)] = true
+	}
 	if err != nil && out == "" {
 		return
 	}
@@ -1024,8 +1098,17 @@ func (m *ctxMgr) fetch(host string, ps []Pane) {
 	trace("parse "+hostKey(host), t1)
 	agy := false
 	for i, p := range ps {
+		// no transcript found, or its cost not looked at by this run: read again later, less and less often
+		if meta[i].Path == "" || !costRun && !m.noCost {
+			m.wait[p.key()] = min(max(2*m.wait[p.key()], waitFirst), waitMax)
+		} else {
+			delete(m.wait, p.key())
+		}
+		m.scanned[p.key()] = now
 		m.meta[p.key()] = meta[i]
 		pk := paneCacheKey(p)
+		cur := meta[i].Cur
+		m.cur[pk] = cur
 		if c, ok := got[i]; ok && (c.hasData() || c.Source != "" || c.CostPending) {
 			if opts.CtxOnly { // this run read no cost source: keep the cost an earlier full read found
 				if old := m.cc.Panes[pk]; old != nil && p.Kind == "claude" {
@@ -1037,8 +1120,8 @@ func (m *ctxMgr) fetch(host string, ps []Pane) {
 			if mt := meta[i]; p.Kind == "claude" && (mt.How == "session" || mt.How == "resume") && mt.Path != "" {
 				sid = strings.TrimSuffix(filepath.Base(mt.Path), ".jsonl")
 			}
-			e := &paneEnt{At: now.Unix(), Tr: c, Sid: sid}
-			if old := m.cc.Panes[pk]; old == nil || old.Tr != c || old.Sid != sid {
+			e := &paneEnt{At: now.Unix(), Tr: c, Sid: sid, Cur: cur}
+			if old := m.cc.Panes[pk]; old == nil || old.Tr != c || old.Sid != sid || old.Cur != cur {
 				m.cc.smallDirty = true
 			} else if e.stored = old.stored; now.Unix()-e.stored >= int64(agentsFresh/2/time.Second) {
 				m.cc.smallDirty = true // only the time of reading moved, but `tade agents` would soon distrust the stored one
@@ -1108,7 +1191,7 @@ func mergeCtxWhy(p Pane, screen, tr Ctx) (Ctx, []string) {
 	note := func(f string, a ...any) { why = append(why, fmt.Sprintf(f, a...)) }
 	if tr.Source == "remote-control" {
 		c := naCtx()
-		c.Source, c.Model = "remote-control", p.Model
+		c.Source, c.Model, c.RCPids = "remote-control", p.Model, tr.RCPids
 		note("pane runs `claude remote-control` (server mode): no context of its own -> n/a (never guessed from the cwd)")
 		return c, why
 	}
@@ -1209,15 +1292,40 @@ func (t *Tracker) RefreshCtx(ps []Pane, now time.Time, wait bool) {
 		if s := t.sc[p.key()]; s.Source == "statusline" && s.Pct >= 0 && p.Kind != "claude" {
 			continue
 		}
+		if t.cm.unchanged(p, t.memo[p.key()].changed, now) {
+			continue // no output since its last scan (AC-PUSH9)
+		}
 		need = append(need, p)
 	}
 	t.cm.refresh(need, now, wait)
+}
+
+// Known says whether a pane can be listed (call after RefreshCtx). Only its first context read tells a
+// `claude remote-control` server from a conversation, so a linked claude pane is held back until that read
+// is over: it must never show up as an ordinary agent first (AC-LINKSTOP).
+func (t *Tracker) Known(p Pane) bool {
+	if !p.Ext || p.Owned || p.Dead || p.Dir == "" || p.Kind != "claude" {
+		return true
+	}
+	t.cm.mu.Lock()
+	defer t.cm.mu.Unlock()
+	return t.cm.tried[paneCacheKey(p)]
 }
 
 // Ctx returns the merged context data for a pane.
 func (t *Tracker) Ctx(p Pane) Ctx {
 	c, _ := t.CtxWhy(p)
 	return c
+}
+
+// SessionID is the current conversation of a claude pane, as its session file names it; "" = not known.
+func (t *Tracker) SessionID(p Pane) string {
+	if p.Kind != "claude" || p.Dead {
+		return ""
+	}
+	t.cm.mu.Lock()
+	defer t.cm.mu.Unlock()
+	return t.cm.cur[paneCacheKey(p)]
 }
 
 // CtxWhy is Ctx plus the source decision chain (for `tade ctx --debug`).

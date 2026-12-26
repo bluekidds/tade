@@ -1,13 +1,13 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -106,6 +106,8 @@ const (
 	reset   = "\x1b[0m"
 )
 
+const animEvery = 200 * time.Millisecond
+
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 func reducedMotion() bool {
@@ -138,8 +140,9 @@ const (
 	rHeader
 	rAgent
 	rSub    // non-selectable second line under an agent (the prompt it is waiting on)
-	rLoose  // Claude session outside tmux (AC-PROTECT): enter / T protects it
-	rRemote // session started from Claude (AC-RC): enter opens it in the browser
+	rElse   // a conversation outside tade (AC-ELSEWHERE): enter asks and continues it
+	rView   // one a Claude project runs: enter opens it in the browser
+	rHidden // a hidden agent under "N hidden" (AC-LINKSTOP): enter shows it again
 )
 
 type row struct {
@@ -152,8 +155,15 @@ type row struct {
 	state  State
 	sel    bool
 	action func()
-	loose  looseRow
-	remote remoteRow
+	item   elseItem
+}
+
+// linkEvent is what an off-thread close reports: what was found (a question to ask, or close at once), or the
+// outcome.
+type linkEvent struct {
+	plan, ran *closePlan
+	done      string
+	err       error
 }
 
 type prompt struct {
@@ -214,15 +224,46 @@ type Sidebar struct {
 	hideIdle  bool            // `H`: list only agents that need you or work
 	rp        *replyState     // inline y/n / numbered-menu reply in progress
 	loose     []looseRow      // Claude sessions outside tmux (AC-PROTECT)
-	curLoose  string          // ref of the selected loose row
+	curElse   string          // host and ref of the selected row outside tade
 	protCh    chan protectDone
 	remote    []remoteRow // sessions started from Claude (AC-RC)
-	curRemote string      // bridge id of the selected remote row
+	push      *push       // tmux control connections (AC-PUSH); nil or not live: polling
+	painted   []string    // the lines on screen
+	spins     []spinCell  // where draw put a spinner
+	other     []elseItem  // AC-ELSEWHERE: the merged list, from the feed
+	contAsk   *elseItem   // the continue question, waiting for y/N
+
+	// AC-LINKSTOP
+	read       map[string]bool // hosts whose session files the feed has read
+	hidden     hiddenList
+	showHidden bool           // the "N hidden" section is open
+	curHidden  string         // key of the selected hidden row
+	askX       *Pane          // x on an agent tade did not start: v / h / c
+	confirm    *closePlan     // the close question, waiting for y/N
+	linkCh     chan linkEvent // results of planning and closing
+}
+
+// spinCell is a screen cell that shows the spinner.
+type spinCell struct {
+	row int // 1-based
+	bg  string
+}
+
+// spin redraws only the spinner cells: a frame changes nothing else, and laying out the whole sidebar
+// several times a second is most of its own work while agents are busy.
+func (s *Sidebar) spin() {
+	var b strings.Builder
+	for _, c := range s.spins {
+		b.WriteString("\x1b[" + strconv.Itoa(c.row) + ";2H" + c.bg + glyph(Working, s.frame) + reset)
+	}
+	os.Stdout.WriteString(b.String())
 }
 
 type feedSnap struct {
 	loose  []looseRow
 	remote []remoteRow
+	other  []elseItem
+	read   map[string]bool
 }
 
 type protectDone struct {
@@ -234,6 +275,7 @@ func runSidebar(cfg Config) int {
 	// AC29: stay small — collect garbage early and keep a soft ceiling on the heap.
 	debug.SetGCPercent(50)
 	debug.SetMemoryLimit(24 << 20)
+	runtime.GOMAXPROCS(1) // one reader and one loop: more threads only spin up and go back to sleep
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return die(err)
@@ -247,7 +289,7 @@ func runSidebar(cfg Config) int {
 		stty(tty, saved)
 	}()
 
-	s := &Sidebar{cfg: cfg, states: map[string]State{}, ctxs: map[string]Ctx{}, tr: newTracker(), lastDir: cwd(), collapsed: map[string]bool{}}
+	s := &Sidebar{cfg: cfg, states: map[string]State{}, ctxs: map[string]Ctx{}, tr: newTracker(), lastDir: cwd(), collapsed: map[string]bool{"projects": true}}
 	defer s.tr.cm.flush()
 	// Register for SIGWINCH before reading the size: tmux resizes this pane right after start-up
 	// (the split), and a resize between the read and the registration would leave a stale frame.
@@ -261,19 +303,23 @@ func runSidebar(cfg Config) int {
 	go readKeys(tty, keys)
 	tick := time.NewTicker(1200 * time.Millisecond)
 	defer tick.Stop()
-	anim := time.NewTicker(120 * time.Millisecond)
+	anim := time.NewTicker(animEvery)
 	defer anim.Stop()
+	spinning := true // the spinner's timer runs only while something is working
 	extCh := make(chan extSnap, 1)
 	looseCh := make(chan feedSnap, 1)
 	s.protCh = make(chan protectDone, 1)
+	s.linkCh = make(chan linkEvent, 1)
 	lf := &looseFeed{}
 	go lf.loop(func() {
 		select {
-		case looseCh <- feedSnap{lf.snapshot(), lf.remoteSnapshot()}:
+		case looseCh <- feedSnap{lf.snapshot(), lf.remoteSnapshot(), lf.elsewhere(nil), lf.readHosts()}:
 		default:
 		}
 	})
 
+	s.push = newPush(s)
+	defer s.push.close()
 	s.refresh()
 	go pollExternal(cfg, extCh)
 	s.draw()
@@ -286,12 +332,21 @@ func runSidebar(cfg Config) int {
 			s.handle(k)
 		case <-winch:
 			s.w, s.h = termSize()
+			s.painted = nil
 			if s.w < 24 { // squashed by a proportional shrink: do not rely on the hook alone
 				healSidebarWidth(cfg.SidebarWidth)
 			}
 			s.build()
 		case <-tick.C:
-			s.refresh()
+			if !s.push.tick() {
+				s.refresh()
+			} else if s.anyWorking() {
+				s.build() // what a row says about time still moves while nothing is captured
+			}
+		case <-s.push.wake:
+			s.push.run()
+		case <-s.push.timer.C:
+			s.push.run()
 		case x := <-extCh:
 			s.ext = x.panes
 			for k, v := range x.states {
@@ -303,18 +358,30 @@ func runSidebar(cfg Config) int {
 			s.setTails(x.tails)
 			s.build()
 		case l := <-looseCh:
-			s.loose, s.remote = l.loose, l.remote
+			s.loose, s.remote, s.other, s.read = l.loose, l.remote, l.other, l.read
 			s.build()
 		case d := <-s.protCh:
 			s.protected(d)
+		case e := <-s.linkCh:
+			s.linked(e)
 		case <-anim.C:
 			if reducedMotion() || !s.anyWorking() {
+				anim.Stop()
+				spinning = false
 				continue
 			}
 			s.frame++
-			s.build()
+			if s.msg == "" || time.Now().Before(s.msgUntil) {
+				s.spin()
+				continue
+			}
+			s.msg = "" // the message has run out: draw it away
 		}
 		s.draw()
+		if !spinning && !reducedMotion() && s.anyWorking() {
+			anim.Reset(animEvery)
+			spinning = true
+		}
 	}
 	return 0
 }
@@ -323,35 +390,48 @@ func runSidebar(cfg Config) int {
 func pollExternal(cfg Config, ch chan<- extSnap) {
 	tr := newTracker()
 	for {
-		ps := discoverAll(false)
-		st := map[string]State{}
-		cx := map[string]Ctx{}
-		tl := map[string]string{}
-		now := time.Now()
-		for i, state := range tr.Poll(ps, cfg, now) {
-			st[ps[i].key()] = state
-		}
-		tr.RefreshCtx(ps, now, false)
-		for _, p := range ps {
-			cx[p.key()] = tr.Ctx(p)
-			tl[p.key()] = tr.Tail(p)
-		}
+		x, found := pollExternalOnce(cfg, tr)
 		select {
-		case ch <- extSnap{ps, st, cx, tl}:
+		case ch <- x:
 		default:
 		}
-		time.Sleep(3 * time.Second)
+		pushLog("extscan %d", found)
+		time.Sleep(extWait(found))
 	}
+}
+
+// pollExternalOnce is one snapshot of the sessions tade did not start. found also counts those held back
+// until their first context read, so that they are looked for again soon (AC-PUSH9, AC-LINKSTOP).
+func pollExternalOnce(cfg Config, tr *Tracker) (snap extSnap, found int) {
+	ps := discoverAll(false)
+	found = len(ps)
+	st := map[string]State{}
+	cx := map[string]Ctx{}
+	tl := map[string]string{}
+	now := time.Now()
+	for i, state := range tr.Poll(ps, cfg, now) {
+		st[ps[i].key()] = state
+	}
+	tr.RefreshCtx(ps, now, false)
+	ps = slices.DeleteFunc(ps, func(p Pane) bool { return !tr.Known(p) })
+	for _, p := range ps {
+		cx[p.key()] = tr.Ctx(p)
+		tl[p.key()] = tr.Tail(p)
+	}
+	return extSnap{ps, st, cx, tl}, found
 }
 
 // stateOf is the shown state of a pane: a server pane with a busy session is Working (AC-RC).
 func (s *Sidebar) stateOf(p Pane, busy map[string]bool) State {
+	if isServer(p, s.ctxs[p.key()]) {
+		return Idle // a connection never works and never needs you (AC-LINKSTOP)
+	}
 	return parentState(p, s.states[p.key()], busy)
 }
 
 func (s *Sidebar) anyWorking() bool {
-	for _, r := range s.remote {
-		if r.Status == "busy" {
+	for _, r := range s.items() {
+		if !r.Hidden && r.Status == "busy" {
 			return true
 		}
 	}
@@ -385,6 +465,9 @@ func (s *Sidebar) flash(m string) {
 }
 
 func (s *Sidebar) refresh() {
+	if s.push.sync() {
+		return
+	}
 	if ps, err := agents(); err == nil {
 		s.panes = ps
 	}
@@ -405,6 +488,7 @@ func (s *Sidebar) refresh() {
 	s.inbox = len(ms)
 	s.syncStage()
 	s.build()
+	s.push.maintain()
 }
 
 // setTails merges per-agent last lines (from the existing batched capture).
@@ -423,8 +507,13 @@ func (s *Sidebar) syncStage() {
 	if st == "" || st == s.shown {
 		return
 	}
-	s.shown = st
 	all, _ := listPanes()
+	s.followStage(st, all)
+}
+
+// followStage selects the agent that is on the stage.
+func (s *Sidebar) followStage(st string, all []Pane) {
+	s.shown = st
 	for _, v := range all {
 		if v.ID != st {
 			continue
@@ -440,7 +529,16 @@ func (s *Sidebar) syncStage() {
 	}
 }
 
-func (s *Sidebar) all() []Pane { return append(append([]Pane{}, s.panes...), s.ext...) }
+// all are the listed agents: hidden ones are left out.
+func (s *Sidebar) all() []Pane {
+	out := append([]Pane{}, s.panes...)
+	for _, p := range s.ext {
+		if !s.hidden.has(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 func (s *Sidebar) projects() []string {
 	seen := map[string]bool{}
@@ -496,6 +594,9 @@ func (s *Sidebar) agentRow(p Pane, indent int) row {
 		}
 	}
 	right := deckRight(s.ctxs[p.key()], s.w-4-1-10-2*indent)
+	if c := s.ctxs[p.key()]; isServer(p, c) { // no context bar, no cost
+		right = fgHint + connShort(childCount(p, c, s.remote, s.read))
+	}
 	return row{kind: rAgent, text: strings.Repeat("  ", indent) + name + mark, key: right, pane: p, state: st, sel: true, indent: indent}
 }
 
@@ -515,8 +616,9 @@ func (s *Sidebar) deckItems() []deckAgent {
 
 func (s *Sidebar) build() {
 	var rows []row
+	s.hidden = loadHidden()
 	items := s.deckItems()
-	head := bold + fgText + " " + deckHeader(withRemoteTotals(totalsOf(items), s.remote), s.w-2) + reset
+	head := bold + fgText + " " + deckHeader(withElsewhereTotals(totalsOf(items), s.items()), s.w-2) + reset
 	if s.hideIdle {
 		head += fgHint + " · idle hidden"
 	}
@@ -550,65 +652,53 @@ func (s *Sidebar) build() {
 	}
 	s.deck = buildDeck(items, deckOpts{Filter: s.filter, Project: s.project, Collapsed: s.collapsed, HideIdle: s.hideIdle})
 	subRows := 0
-	loose := visibleLoose(s.loose, s.remote)
-	looseDone := (len(loose) == 0 && len(s.remote) == 0) || s.filter != ""
-	addRemote := func() {
-		if len(s.remote) == 0 {
+	var here, projects, hidElse []elseItem
+	for _, it := range s.items() {
+		switch {
+		case it.Hidden:
+			hidElse = append(hidElse, it)
+		case it.projectsGroup():
+			projects = append(projects, it)
+		default:
+			here = append(here, it)
+		}
+	}
+	elseDone := len(here)+len(projects) == 0 || s.filter != ""
+	addGroup := func(key, title string, list []elseItem, kind rowKind) {
+		if len(list) == 0 {
 			return
 		}
 		rows = append(rows, s.gap(len(rows) > 1)...)
 		arrow := "▾ "
-		if s.collapsed["remote"] {
+		if s.collapsed[key] {
 			arrow = "▸ "
 		}
-		rows = append(rows, row{kind: rHeader, text: fgHint + arrow + fmt.Sprintf("FROM CLAUDE (%d)", len(s.remote)), gkey: "remote", sel: true})
-		if s.collapsed["remote"] {
+		head := fgHint + arrow + fmt.Sprintf("%s (%d)", title, len(list))
+		waiting := 0
+		for _, it := range list {
+			if it.Status == "waiting" {
+				waiting++
+			}
+		}
+		if waiting > 0 && s.collapsed[key] {
+			head = fgAmber + arrow + fmt.Sprintf("%s (%d) %d waiting", title, len(list), waiting)
+		}
+		rows = append(rows, row{kind: rHeader, text: head, gkey: key, sel: true})
+		if s.collapsed[key] {
 			return
 		}
-		for _, r := range s.remote {
-			st, mark := Idle, ""
-			switch r.Status {
-			case "busy":
-				st = Working
-			case "waiting": // in words, and first, so a narrow sidebar does not cut them off
-				st, mark = Waiting, fgAmber+"waiting for you "
-			}
-			if r.CopyOf != "" {
-				mark = fgHint + secondCopy + " "
-			}
-			sub := r.Host
-			if d := rcFolder(r.Cwd); d != "" {
-				sub += " · " + d
-			}
-			rows = append(rows, row{kind: rRemote, text: mark + fgText + r.Name + "  " + fgHint + sub, state: st, remote: r, sel: true})
+		for _, it := range list {
+			rows = append(rows, elseRow(it, kind))
 		}
 	}
-	addNotProtected := func() {
-		if len(loose) == 0 {
-			return
-		}
-		rows = append(rows, s.gap(len(rows) > 1)...)
-		arrow := "▾ "
-		if s.collapsed["loose"] {
-			arrow = "▸ "
-		}
-		rows = append(rows, row{kind: rHeader, text: fgAmber + arrow + fmt.Sprintf("NOT PROTECTED (%d)", len(loose)), gkey: "loose", sel: true})
-		if s.collapsed["loose"] {
-			return
-		}
-		for _, l := range loose {
-			txt := fgText + l.Name + "  " + fgHint + l.Host + " · " + looseReason(l)
-			rows = append(rows, row{kind: rLoose, text: txt, loose: l, sel: true})
-		}
-	}
-	addLoose := func() {
-		looseDone = true
-		addNotProtected()
-		addRemote()
+	addElsewhere := func() {
+		elseDone = true
+		addGroup("elsewhere", "ELSEWHERE", here, rElse)
+		addGroup("projects", "PROJECTS · VIEW ONLY", projects, rView)
 	}
 	for _, d := range s.deck {
-		if !looseDone && (d.Kind == dkPin || d.Kind == dkHost || d.Kind == dkProj) {
-			addLoose()
+		if !elseDone && (d.Kind == dkPin || d.Kind == dkHost || d.Kind == dkProj) {
+			addElsewhere()
 		}
 		switch d.Kind {
 		case dkNeeds:
@@ -650,13 +740,35 @@ func (s *Sidebar) build() {
 			}
 		}
 	}
-	if !looseDone {
-		addLoose()
+	if !elseDone {
+		addElsewhere()
 	}
-	if len(items) == 0 && len(loose) == 0 && len(s.remote) == 0 {
+	if len(items) == 0 && len(here)+len(projects) == 0 {
 		rows = append(rows, row{}, row{text: fgHint + "  No agents yet. Press n to start one,"}, row{text: fgHint + "  or L to link your running sessions."})
 	} else if len(s.deck) == 0 {
 		rows = append(rows, row{}, row{text: fgHint + "  No agent matches the filter."})
+	}
+	var hid []Pane
+	for _, p := range s.ext {
+		if s.hidden.has(p) {
+			hid = append(hid, p)
+		}
+	}
+	if n := len(hid) + len(hidElse); n > 0 {
+		rows = append(rows, s.gap(true)...)
+		arrow := "▸ "
+		if s.showHidden {
+			arrow = "▾ "
+		}
+		rows = append(rows, row{kind: rHeader, text: fgHint + arrow + fmt.Sprintf("%d hidden", n), gkey: "hidden", sel: true})
+		if s.showHidden {
+			for _, p := range hid {
+				rows = append(rows, row{kind: rHidden, text: fgMuted + p.Name + "  " + fgHint + "↵ Show", pane: p, sel: true})
+			}
+			for _, it := range hidElse {
+				rows = append(rows, row{kind: rHidden, text: fgMuted + it.Name + "  " + fgHint + "↵ Show", item: it, sel: true})
+			}
+		}
 	}
 	if len(rows) > s.h-2 { // overflowing: spend the blank separator rows on agents instead
 		kept := rows[:0:0]
@@ -674,11 +786,11 @@ func (s *Sidebar) build() {
 		switch {
 		case r.kind == rAgent && s.curID != "" && r.pane.key() == s.curID:
 			idx = i
-		case r.kind == rHeader && r.gkey != "" && s.curID == "" && s.curLoose == "" && s.curRemote == "" && s.curGroup != "" && r.gkey == s.curGroup:
+		case r.kind == rHeader && r.gkey != "" && s.curID == "" && s.curElse == "" && s.curGroup != "" && r.gkey == s.curGroup:
 			idx = i
-		case r.kind == rLoose && s.curID == "" && s.curLoose != "" && r.loose.Ref == s.curLoose:
+		case (r.kind == rElse || r.kind == rView) && s.curID == "" && s.curElse != "" && elseKey(r.item) == s.curElse:
 			idx = i
-		case r.kind == rRemote && s.curID == "" && s.curRemote != "" && r.remote.BridgeID == s.curRemote:
+		case r.kind == rHidden && s.curID == "" && s.curHidden != "" && hiddenRowKey(r) == s.curHidden:
 			idx = i
 		}
 	}
@@ -726,13 +838,13 @@ func (s *Sidebar) onSelect(open bool) {
 		return
 	}
 	r := s.rows[s.cur]
-	s.curLoose, s.curRemote = "", ""
-	if r.kind == rRemote {
-		s.curID, s.curGroup, s.curRemote = "", "", r.remote.BridgeID
+	s.curElse, s.curHidden = "", ""
+	if r.kind == rHidden {
+		s.curID, s.curGroup, s.curHidden = "", "", hiddenRowKey(r)
 		return
 	}
-	if r.kind == rLoose {
-		s.curID, s.curGroup, s.curLoose = "", "", r.loose.Ref
+	if r.kind == rElse || r.kind == rView {
+		s.curID, s.curGroup, s.curElse = "", "", elseKey(r.item)
 		return
 	}
 	if r.kind != rAgent {
@@ -796,6 +908,9 @@ func (s *Sidebar) popup(cmd, dir string) {
 		args = append(args, "-d", dir)
 	}
 	args = append(args, cmd)
+	if c := userClient(uiSession); c != "" {
+		args = append([]string{args[0], "-c", c}, args[1:]...)
+	}
 	if _, err := tmux(args...); err != nil {
 		s.flash("✗ popup: " + err.Error())
 	}
@@ -830,6 +945,18 @@ func (s *Sidebar) handle(k string) {
 		s.handleReply(k)
 		return
 	}
+	if s.askX != nil {
+		s.handleLinkedX(k)
+		return
+	}
+	if s.confirm != nil {
+		s.handleConfirm(k)
+		return
+	}
+	if s.contAsk != nil {
+		s.handleContinue(k)
+		return
+	}
 	self := shellQuote(selfPath())
 	switch k {
 	case "j", "down":
@@ -844,16 +971,44 @@ func (s *Sidebar) handle(k string) {
 			s.rows[s.cur].action()
 			return
 		}
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rHeader && s.rows[s.cur].gkey == "hidden" {
+			s.showHidden = !s.showHidden
+			s.curID, s.curGroup = "", "hidden"
+			s.build()
+			return
+		}
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rHidden && s.rows[s.cur].item.Ref != "" {
+			it := s.rows[s.cur].item
+			if _, err := unhide(it.Ref, false); err != nil {
+				s.flash("✗ " + err.Error())
+				return
+			}
+			s.curHidden, s.curElse = "", elseKey(it)
+			s.build()
+			s.flash("✓ showing " + it.Name)
+			return
+		}
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rHidden {
+			p := s.rows[s.cur].pane
+			if _, err := unhide(p.Name, false); err != nil {
+				s.flash("✗ " + err.Error())
+				return
+			}
+			s.curHidden, s.curID = "", p.key()
+			s.build()
+			s.flash("✓ showing " + p.Name)
+			return
+		}
 		if s.cur < len(s.rows) && s.rows[s.cur].kind == rHeader && s.rows[s.cur].gkey != "" {
 			s.toggleGroup(s.rows[s.cur].gkey, !s.collapsed[s.rows[s.cur].gkey])
 			return
 		}
-		if s.cur < len(s.rows) && s.rows[s.cur].kind == rLoose {
-			s.askProtect(s.rows[s.cur].loose)
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rElse {
+			s.askContinue(s.rows[s.cur].item)
 			return
 		}
-		if s.cur < len(s.rows) && s.rows[s.cur].kind == rRemote {
-			s.openRemote(s.rows[s.cur].remote)
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rView {
+			s.openView(s.rows[s.cur].item)
 			return
 		}
 		if _, ok := s.selected(); ok {
@@ -863,8 +1018,8 @@ func (s *Sidebar) handle(k string) {
 			}
 		}
 	case "T":
-		if s.cur < len(s.rows) && s.rows[s.cur].kind == rLoose {
-			s.askProtect(s.rows[s.cur].loose)
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rElse {
+			s.askContinue(s.rows[s.cur].item)
 		}
 	case "a", "tab": // next agent that needs you (n is "new agent"; see SPEC AC30)
 		s.jumpAttention(1)
@@ -991,33 +1146,28 @@ func (s *Sidebar) handle(k string) {
 			})
 		}
 	case "x":
-		if p, ok := s.selected(); ok {
-			if p.Ext {
-				if v := viewerFor(p); v != "" {
-					if s.shown == v {
-						if w := welcomePane(); w != "" {
-							_ = show(w, false)
-						}
-						s.shown = ""
-					}
-					_, _ = tmux("kill-pane", "-t", v)
-				}
-				s.flash("✓ closed viewer — your session " + p.Name + " keeps running")
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rElse {
+			it := s.rows[s.cur].item
+			s.startClose(it.Name, func() (*closePlan, error) { return planElse(it) })
+			return
+		}
+		if s.cur < len(s.rows) && s.rows[s.cur].kind == rView {
+			it := s.rows[s.cur].item
+			if err := hideElsewhere(it); err != nil {
+				s.flash("✗ " + err.Error())
 				return
 			}
-			s.ask("kill "+p.Name+"?  y/N", "", func(a string) {
-				if strings.HasPrefix(strings.ToLower(a), "y") {
-					err := killAgent(p)
-					s.shown, s.curID = "", ""
-					var kept *keptTree
-					if errors.As(err, &kept) {
-						s.flash(keptFlash(kept.tree, s.w))
-					} else {
-						s.flash("✓ killed " + p.Name)
-					}
-					s.refresh()
-				}
-			})
+			s.build()
+			s.flash("✓ removed " + it.Name + " from the list — it keeps running")
+			return
+		}
+		if p, ok := s.selected(); ok {
+			if p.Ext && !p.Owned {
+				s.askX = &p
+				return
+			}
+			cfg := s.cfg
+			s.startClose(p.Name, func() (*closePlan, error) { return planOwn(cfg, p) })
 		}
 	case "d":
 		dir := s.lastDir
@@ -1035,8 +1185,158 @@ func (s *Sidebar) handle(k string) {
 	case "K":
 		s.popup(self+" help | less", "")
 	case "q", "ctrl-c":
-		_, _ = tmux("detach-client")
+		if c := userClient(uiSession); c != "" {
+			_, _ = tmux("detach-client", "-t", c)
+		}
 	}
+}
+
+func (s *Sidebar) closeViewer(p Pane) {
+	if v := viewerFor(p); v != "" {
+		if s.shown == v {
+			if w := welcomePane(); w != "" {
+				_ = show(w, false)
+			}
+			s.shown = ""
+		}
+		_, _ = tmux("kill-pane", "-t", v)
+	}
+	s.flash("✓ closed viewer — your session " + p.Name + " keeps running")
+}
+
+// startClose finds out off the screen's loop what closing a row would do.
+func (s *Sidebar) startClose(name string, plan func() (*closePlan, error)) {
+	s.flash("… looking at " + name)
+	ch := s.linkCh
+	go func() {
+		c, err := plan()
+		ch <- linkEvent{plan: c, err: err}
+	}()
+}
+
+func (s *Sidebar) runClose(c *closePlan) {
+	s.flash("… closing " + c.name)
+	ch := s.linkCh
+	go func() {
+		msg, err := c.run()
+		ch <- linkEvent{ran: c, done: msg, err: err}
+	}()
+}
+
+// handleLinkedX answers "<name> was not started by tade: v close viewer · h remove · c close".
+func (s *Sidebar) handleLinkedX(k string) {
+	p := *s.askX
+	switch k {
+	case "v", "enter":
+		s.askX = nil
+		s.closeViewer(p)
+	case "h":
+		s.askX = nil
+		if err := hideAgent(p); err != nil {
+			s.flash("✗ " + err.Error())
+			return
+		}
+		s.curID = ""
+		s.build()
+		s.flash("✓ removed " + p.Name + " from the list — it keeps running")
+	case "c":
+		s.askX = nil
+		cfg := s.cfg
+		s.startClose(p.Name, func() (*closePlan, error) { return planLinked(cfg, p) })
+	case "esc", "ctrl-c", "q":
+		s.askX = nil
+	}
+}
+
+// handleConfirm answers the close question: only y closes.
+func (s *Sidebar) handleConfirm(k string) {
+	c := s.confirm
+	s.confirm = nil
+	if k != "y" && k != "Y" {
+		s.flash("✓ nothing was closed")
+		return
+	}
+	s.runClose(c)
+}
+
+func (s *Sidebar) linked(e linkEvent) {
+	switch {
+	case e.err != nil:
+		s.flash("✗ " + e.err.Error())
+	case e.plan != nil && e.plan.ask:
+		s.confirm, s.msgUntil = e.plan, time.Time{}
+	case e.plan != nil:
+		s.runClose(e.plan)
+	default:
+		if e.ran != nil && e.ran.typ == rowOwn {
+			s.shown, s.curID = "", ""
+			s.refresh()
+		}
+		if e.ran != nil && e.ran.kept != "" {
+			s.flash(keptFlash(e.ran.kept, s.w))
+		} else {
+			s.flash("✓ " + e.done)
+		}
+	}
+}
+
+// questionLines is what the footer shows while a linked agent is being asked about.
+func (s *Sidebar) questionLines(w, max int) []string {
+	switch {
+	case s.contAsk != nil:
+		var out []string
+		for _, l := range wrapWords(continueQuestion(*s.contAsk), w-2) {
+			out = append(out, fgText+" "+l)
+		}
+		if len(out) > max-1 && max > 1 {
+			out = out[:max-1]
+		}
+		return append(out, fgAmber+" continue here?  y/N")
+	case s.askX != nil:
+		return []string{fgAmber + " " + shownName(*s.askX) + " was not started by tade:", fgText + " v close viewer · h remove · c close"}
+	case s.confirm != nil:
+		var out []string
+		for _, l := range wrapWords(s.confirm.question, w-2) {
+			out = append(out, fgText+" "+l)
+		}
+		if len(out) > max-1 && max > 1 {
+			out = out[:max-1]
+		}
+		return append(out, fgAmber+" close it?  y/N")
+	}
+	return nil
+}
+
+// wrapWords breaks text into lines of at most w cells; a longer word is cut.
+func wrapWords(text string, w int) []string {
+	if w < 8 {
+		w = 8
+	}
+	var out []string
+	line := ""
+	for _, word := range strings.Fields(text) {
+		if line != "" && displayWidth(line)+1+displayWidth(word) > w {
+			out, line = append(out, line), ""
+		}
+		if line != "" {
+			line += " "
+		}
+		line += word
+		for displayWidth(line) > w {
+			cut := 0
+			for i, r := range line {
+				if displayWidth(line[:i])+runeWidth(r) > w {
+					break
+				}
+				cut = i + utf8.RuneLen(r)
+			}
+			out, line = append(out, line[:cut]), line[cut:]
+		}
+	}
+	if line != "" {
+		out = append(out, line)
+	}
+	return out
 }
 
 // replyOptions: one-key answers for a waiting agent, parsed from its last captured lines.
@@ -1106,6 +1406,10 @@ func (s *Sidebar) draw() {
 	if s.pr != nil {
 		footer = 3
 	}
+	ask := s.questionLines(w, h-4)
+	if s.pr == nil && len(ask) > 0 {
+		footer = 1 + len(ask)
+	}
 	body := h - footer
 	if s.cur < s.scroll {
 		s.scroll = s.cur
@@ -1118,6 +1422,7 @@ func (s *Sidebar) draw() {
 	}
 	var b strings.Builder
 	b.WriteString("\x1b[H")
+	s.spins = s.spins[:0]
 	for i := 0; i < body; i++ {
 		j := i + s.scroll
 		if j >= len(s.rows) {
@@ -1131,6 +1436,9 @@ func (s *Sidebar) draw() {
 		if selRow {
 			bg, bar = bgSel, fgBlue+"▌"
 		}
+		if (r.kind == rAgent || r.kind == rElse || r.kind == rView) && r.state == Working && !reducedMotion() {
+			s.spins = append(s.spins, spinCell{i + 1, bg})
+		}
 		var txt string
 		switch r.kind {
 		case rMenu:
@@ -1138,6 +1446,9 @@ func (s *Sidebar) draw() {
 			txt = bar + " " + fit(bg+strings.ReplaceAll(r.text, reset, reset+bg), w-5) + bg + " " + key
 		case rAgent:
 			g := glyph(r.state, s.frame)
+			if isServer(r.pane, s.ctxs[r.pane.key()]) {
+				g = fgHint + "⌁" // an antenna, not the idle circle
+			}
 			name := fgText + r.text
 			if selRow {
 				name = bold + name
@@ -1148,10 +1459,16 @@ func (s *Sidebar) draw() {
 				nameW, r.key = w-4, ""
 			}
 			txt = bar + g + " " + fit(bg+strings.ReplaceAll(name, reset, reset+bg), nameW) + bg + " " + r.key
-		case rRemote:
+		case rHidden:
+			txt = bar + "   " + fit(bg+strings.ReplaceAll(r.text, reset, reset+bg), w-4)
+		case rView:
 			txt = bar + glyph(r.state, s.frame) + " " + fit(bg+strings.ReplaceAll(r.text, reset, reset+bg), w-4)
-		case rLoose:
-			txt = bar + fgAmber + "⚠ " + fit(bg+strings.ReplaceAll(r.text, reset, reset+bg), w-4)
+		case rElse:
+			mark := glyph(r.state, s.frame)
+			if r.item.Risk != "" && r.state == Idle {
+				mark = fgAmber + "⚠"
+			}
+			txt = bar + mark + " " + fit(bg+strings.ReplaceAll(r.text, reset, reset+bg), w-4)
 		case rHeader:
 			if r.sel {
 				txt = bar + " " + r.text
@@ -1175,6 +1492,13 @@ func (s *Sidebar) draw() {
 			in = in[sz:]
 		}
 		b.WriteString(line(bgPanel, fgText+" › "+in+"\x1b[7m \x1b[27m"))
+	case len(ask) > 0:
+		for i, l := range ask {
+			if i > 0 {
+				b.WriteString("\r\n")
+			}
+			b.WriteString(line(bgPanel, l))
+		}
 	case s.rp != nil:
 		b.WriteString(line(bgPanel, fgAmber+" "+replyHint(s.rp.opts, w-1)))
 	case time.Now().Before(s.msgUntil):
@@ -1185,9 +1509,9 @@ func (s *Sidebar) draw() {
 		b.WriteString(line(bgPanel, c+" "+s.msg))
 	default:
 		hc := hintCtx{Filter: s.filter != ""}
-		if s.cur >= 0 && s.cur < len(s.rows) && s.rows[s.cur].kind == rLoose {
+		if s.cur >= 0 && s.cur < len(s.rows) && s.rows[s.cur].kind == rElse {
 			hc.Loose = true
-		} else if s.cur >= 0 && s.cur < len(s.rows) && s.rows[s.cur].kind == rRemote {
+		} else if s.cur >= 0 && s.cur < len(s.rows) && s.rows[s.cur].kind == rView {
 			hc.Remote = true
 		} else if p, ok := s.selected(); ok {
 			hc.Agent, hc.Ext = true, p.Ext
@@ -1196,7 +1520,7 @@ func (s *Sidebar) draw() {
 		}
 		b.WriteString(line(bgPanel, fgHint+" "+footerHints(hc, w-1)))
 	}
-	os.Stdout.WriteString(b.String())
+	s.paint(b.String())
 }
 
 func readKeys(tty *os.File, ch chan<- string) {
@@ -1329,7 +1653,7 @@ func (s *Sidebar) handleMouse(m string) {
 				s.rows[i].action()
 			} else if s.rows[i].kind == rHeader {
 				s.handle("enter")
-			} else if same {
+			} else if same || s.rows[i].kind == rHidden {
 				s.handle("enter")
 			}
 		}
@@ -1426,41 +1750,89 @@ func healSidebarWidth(want int) {
 	_, _ = tmux("resize-pane", "-t", id, "-x", strconv.Itoa(sidebarCols(want, total)))
 }
 
-// openRemote opens the conversation of a remote row in the browser.
-func (s *Sidebar) openRemote(r remoteRow) {
-	if !isBridgeID(r.BridgeID) {
-		return
+// items is the merged list with what is hidden marked now.
+func (s *Sidebar) items() []elseItem {
+	other := s.other
+	if other == nil { // no feed yet, or a test that sets the rows only
+		other = buildElsewhere(s.loose, s.remote, nil)
 	}
-	if err := openURL(rcURLBase + r.BridgeID); err != nil {
-		s.flash("✗ cannot open the browser: " + rcURLBase + r.BridgeID)
-		return
+	hid := map[string]bool{}
+	for _, h := range s.hidden {
+		if h.SID != "" {
+			hid[h.key()] = true
+		}
 	}
-	s.flash("opening " + r.Name)
+	out := slices.Clone(other)
+	for i := range out {
+		out[i].Hidden = hid[out[i].hiddenEnt().key()]
+	}
+	return out
 }
 
-// askProtect confirms in the footer, then runs `protect` off the UI thread.
-func (s *Sidebar) askProtect(l looseRow) {
-	if l.Self {
-		s.flash("✗ cannot protect the session that runs this command")
+func elseKey(it elseItem) string { return it.rawHost + "|" + it.Ref }
+
+func hiddenRowKey(r row) string {
+	if r.item.Ref != "" {
+		return elseKey(r.item)
+	}
+	return hiddenKey(r.pane)
+}
+
+// elseRow: name, then kind, place and host; the state comes first so a narrow sidebar does not cut it off.
+func elseRow(it elseItem, kind rowKind) row {
+	st, mark := Idle, ""
+	switch it.Status {
+	case "busy":
+		st = Working
+	case "waiting":
+		st, mark = Waiting, fgAmber+"waiting for you "
+	}
+	if it.CopyOf != "" {
+		mark = fgHint + secondCopy + " "
+	}
+	sub := it.Kind + " · " + elseWhere(it) + " · " + it.Host
+	return row{kind: kind, text: mark + fgText + it.Name + "  " + fgHint + sub, state: st, item: it, sel: true}
+}
+
+// openView opens a project's conversation: its thread when known.
+func (s *Sidebar) openView(it elseItem) {
+	u := it.ProjectURL
+	if u == "" {
+		u = it.URL
+	}
+	if u == "" {
+		s.flash("✗ " + it.Why)
 		return
 	}
-	label := "protect " + l.Name + "? original stops  [y/N]"
-	if !l.Alive {
-		label = "resume " + l.Name + " so it keeps running after the window closes?  [y/N]"
-	} else if l.Entrypoint == "claude-desktop" {
-		label = "protect " + l.Name + "? original stops; close it in Claude desktop too  [y/N]"
+	if err := openURL(u); err != nil {
+		s.flash("✗ cannot open the browser: " + u)
+		return
 	}
-	s.ask(label, "", func(a string) {
-		if a = strings.ToLower(strings.TrimSpace(a)); a != "y" && a != "yes" {
-			return
-		}
-		s.flash("… protecting " + l.Name)
-		ch := s.protCh
-		go func() {
-			res, err := runProtect(s.cfg, l.Ref, l.rawHost, true, io.Discard)
-			ch <- protectDone{res, err}
-		}()
-	})
+	s.flash("opening " + it.Name)
+}
+
+// askContinue asks in the footer; only y continues.
+func (s *Sidebar) askContinue(it elseItem) {
+	if it.Why != "" {
+		s.flash("✗ " + it.Why)
+		return
+	}
+	s.contAsk, s.msgUntil = &it, time.Time{}
+}
+
+func (s *Sidebar) handleContinue(k string) {
+	it := *s.contAsk
+	s.contAsk = nil
+	if k != "y" && k != "Y" {
+		s.flash("✓ nothing changed")
+		return
+	}
+	s.flash("… continuing " + it.Name)
+	ch := s.protCh
+	go func() {
+		res, err := continueItem(s.cfg, it, "")
+		ch <- protectDone{protectResult{Name: res.Name, PaneID: res.paneID}, err}
+	}()
 }
 
 func (s *Sidebar) protected(d protectDone) {
@@ -1469,10 +1841,10 @@ func (s *Sidebar) protected(d protectDone) {
 		return
 	}
 	if d.res.PaneID != "" && !strings.Contains(d.res.Name, "/") {
-		s.started(d.res.PaneID, "protected → "+d.res.Name, nil)
+		s.started(d.res.PaneID, "continued → "+d.res.Name, nil)
 		return
 	}
-	s.flash("✓ protected → " + d.res.Name)
+	s.flash("✓ continued → " + d.res.Name)
 }
 
 // displayGroupLabel is the sidebar's plain-language host label: the " · tmux" marker (kept in the

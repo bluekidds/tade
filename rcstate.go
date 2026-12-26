@@ -32,7 +32,7 @@ const rcHeadWindow = 256 << 10
 func fromProject(content json.RawMessage) bool {
 	return slices.ContainsFunc(contentBlocks(content), func(b vblock) bool {
 		t := strings.TrimLeft(b.Text, " \t\r\n")
-		return b.Type == "text" && (strings.HasPrefix(t, "<wake") || strings.HasPrefix(t, "<coordinator-relay"))
+		return b.Type == "text" && (strings.HasPrefix(t, "<wake") || strings.HasPrefix(t, "<coordinator-relay") || strings.HasPrefix(t, `<relay from="coordinator"`))
 	})
 }
 
@@ -48,8 +48,9 @@ func lineMark(line []byte) (mark byte, project bool) {
 	}
 	var j struct {
 		vline
-		Origin     origin `json:"origin"`
-		Attachment struct {
+		ProjectsSession bool   `json:"projectsSession"`
+		Origin          origin `json:"origin"`
+		Attachment      struct {
 			Type   string          `json:"type"`
 			Origin origin          `json:"origin"`
 			Prompt json.RawMessage `json:"prompt"`
@@ -93,7 +94,7 @@ func lineMark(line []byte) (mark byte, project bool) {
 			}
 			hasText = hasText || b.Type == "text"
 		}
-		project = fromProject(j.Message.Content)
+		project = j.ProjectsSession || fromProject(j.Message.Content)
 		if j.Origin.Kind != "" {
 			return who(j.Origin.Kind), project
 		}
@@ -200,7 +201,7 @@ func reduceState(marks string) (ended, open bool) {
 func applyState(rows []remoteRow, marks map[string]string) {
 	for i := range rows {
 		r := &rows[i]
-		if m := marks[r.SessionID]; m != "" {
+		if m := marks[r.SessionID]; m != "" && m != "-" {
 			project := strings.Contains(m, "j")
 			r.Project = &project
 		}
@@ -229,30 +230,57 @@ func parseRemoteMarks(out string) map[string]string {
 	return marks
 }
 
-// remoteStateScript follows remoteLooseScript (which sets $d): for every live session started from Claude it prints
-// the letters of the end of its transcript, with j from its start when the end has none. Runs in a subshell, under sh or zsh. 1048577 = followWindow + 1.
-const remoteStateScript = `( pd="${TADE_CLAUDE_PROJECTS:-$HOME/.claude/projects}"; a='` + rcStateAwk + `'; ` +
+// remoteStateScript follows remoteLooseScript (which sets $d and $recent): for every session started from Claude
+// and every one outside tmux it prints the letters of the end of its transcript, with j from its start when the end
+// has none ("-" = no transcript), and for a project's one the rcmeta lines. Runs in a subshell, under sh or zsh.
+// 1048577 = followWindow + 1.
+const remoteStateScript = `( pd="${TADE_CLAUDE_PROJECTS:-$HOME/.claude/projects}"; a='` + rcStateAwk + `'; b='` + rcMetaAwk + `'; ` +
 	`for f in "$d"/*.json; do [ -f "$f" ] || continue; p=${f##*/}; p=${p%.json}; case "$p" in ''|*[!0-9]*) continue;; esac; ` +
-	`kill -0 "$p" 2>/dev/null || continue; j=$(tr -d '\n' < "$f"); case "$j" in *'"sdk-cli"'*|*'"claude-desktop"'*) ;; *) continue;; esac; case "$j" in *'"bridgeSessionId"'*) ;; *) continue;; esac; ` +
+	`kill -0 "$p" 2>/dev/null || case "$recent" in *"$f"*) ;; *) continue;; esac; j=$(tr -d '\n' < "$f"); ` +
+	`case "$j" in *'"sdk-cli"'*|*'"claude-desktop"'*) ;; *) case "$j" in *'"tmux":""'*) ;; *'"tmux":'*) continue;; esac;; esac; ` +
 	`sid=$(printf '%s\n' "$j" | LC_ALL=C sed -n 's/.*"sessionId" *: *"\([0-9a-fA-F-]*\)".*/\1/p'); [ ${#sid} -eq 36 ] || continue; ` +
-	`tf=; for x in "$pd"/*/"$sid".jsonl; do [ -f "$x" ] && { [ -z "$tf" ] || [ "$x" -nt "$tf" ]; } && tf=$x; done; [ -r "$tf" ] || continue; ` +
+	`tf=; for x in "$pd"/*/"$sid".jsonl; do [ -f "$x" ] && { [ -z "$tf" ] || [ "$x" -nt "$tf" ]; } && tf=$x; done; ` +
+	`[ -n "$tf" ] || { echo "` + rcStateMark + `$sid|-"; continue; }; [ -r "$tf" ] || continue; ` +
 	`n=$(($(wc -c < "$tf"))); cut=0; [ "$n" -gt 1048577 ] && cut=1; ` +
-	`m=$(tail -c 1048577 "$tf" | LC_ALL=C awk -v cut="$cut" -v head="` + rcStateMark + `$sid|" "$a"); l=${m##*|}; ` +
-	`if [ "$cut" = 1 ]; then case "$l" in *j*) ;; *) case "$(head -c 262144 "$tf" | LC_ALL=C awk -v cut=0 -v head= "$a")" in *j*) m="` + rcStateMark + `$sid|j$l";; esac;; esac; fi; ` +
-	`[ -z "$m" ] || printf '%s\n' "$m"; done ); true`
+	`m=$(tail -c 1048577 "$tf" | LC_ALL=C awk -v cut="$cut" -v head="` + rcStateMark + `$sid|" -v th="` + rcTitleMark + `$sid|" -v tf="$tf" "$a"); l=${m##*|}; ` +
+	`if [ "$cut" = 1 ]; then case "$l" in *j*) ;; *) case "$(head -c 262144 "$tf" | LC_ALL=C awk -v cut=0 -v head= "$a")" in *j*) m="${m%|*}|j$l";; esac;; esac; fi; ` +
+	`[ -z "$m" ] || printf '%s\n' "$m"; case "${m##*|}" in *j*) head -c 524288 "$tf" | LC_ALL=C awk -v head="` + rcMetaMark + `$sid|" "$b";; esac; done ); true`
 
 // rcStateAwk is lineMark for awk (macOS awk, gawk, mawk). The line is split at quotes, giving text outside strings
 // and string contents in turn; a quote behind an odd number of backslashes is part of the string, so conversation text
 // can never look like a key. The nesting is followed from the outside text. Regexes and gsub over a whole line are
 // avoided (plain index first): macOS awk takes some 70 ms per pass over 1 MiB. No single quotes in here.
-const rcStateAwk = `cut == 1 && NR == 1 { next }
+const rcStateAwk = `function jstr(s, k,    a, i, c) {
+  a = index(s, k); if (!a) return ""
+  s = substr(s, a + length(k), 600)
+  for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c == "\\") i++; else if (c == "\"") return substr(s, 1, i - 1) }
+  return s
+}
+function machine(s,    i, n, t) {
+  n = split("command-,local-command,wake ,relay,coordinator-relay,system-reminder,task-notification,agent-message", t, ",")
+  for (i = 1; i <= n; i++) if (index(s, "\"content\":\"<" t[i]) || index(s, "\"text\":\"<" t[i]) || index(s, "\"content\":\"\\u003c" t[i]) || index(s, "\"text\":\"\\u003c" t[i])) return 1
+  return index(s, "\"content\":\"Caveat:") || index(s, "\"text\":\"Caveat:")
+}
+function titled(s,    v) {
+  if (index(s, "\"type\":\"user\"") || index(s, "\"type\":\"assistant\"")) return
+  if (index(s, "\"type\":\"custom-title\"")) { v = jstr(s, "\"customTitle\":\""); if (v != "") ctitle = v }
+  if (index(s, "\"type\":\"summary\"")) { v = jstr(s, "\"summary\":\""); if (v != "") stitle = v }
+}
+function asked(s) {
+  if (prompt == "" && index(s, "\"type\":\"user\"") && !index(s, "\"isMeta\":true") && !index(s, "tool_result") && !machine(s)) prompt = substr(s, 1, 3000)
+}
+BEGIN {
+  if (th != "" && cut == 1) { n = 0; while (n < 262144 && (getline l < tf) > 0) { n += length(l) + 1; titled(l); asked(l) }; close(tf) }
+}
+th != "" && !(cut == 1 && NR == 1) { titled($0); if (cut == 0) asked($0) }
+cut == 1 && NR == 1 { next }
 index($0, "\"type\":\"attachment\"") && !index($0, "\"queued_command\"") && !index($0, "\"type\":\"user\"") && !index($0, "\"type\":\"assistant\"") { next }
 !/^[ \t]*[{]/ { next }
 substr($0, length($0)) != "}" && !/[}][ \t\r]*$/ { next }
 !index($0, "\"type\":\"user\"") && !index($0, "\"type\":\"assistant\"") && !index($0, "\"type\":\"attachment\"") && !/"type"[ \t]*:[ \t]*"(user|assistant|attachment)"/ { next }
 {
   n = split($0, a, "\"")
-  d = 0; pj = 0; key = ""; ty = ""; kind = ""; at = ""; akind = ""; sr = ""; txt = 0; res = 0; wrap = ""; side = 0; meta = 0; extra = 0; bad = 0
+  d = 0; pj = 0; key = ""; ty = ""; kind = ""; at = ""; akind = ""; sr = ""; txt = 0; res = 0; wrap = ""; side = 0; meta = 0; extra = 0; bad = 0; ps = 0
   for (i = 1; i <= n; i++) {
     o = a[i]; gsub(/[^][{}]/, "", o)
     for (k = 1; k <= length(o); k++) {
@@ -279,12 +307,13 @@ substr($0, length($0)) != "}" && !/[}][ \t\r]*$/ { next }
       if (d == 1 && a[i+1] ~ /^[ \t]*:[ \t]*true/) {
         if (v == "isSidechain") side = 1
         if (v == "isMeta") meta = 1
+        if (v == "projectsSession") ps = 1
         if (v == "isCompactSummary" || v == "isVisibleInTranscriptOnly") extra = 1
       }
       continue
     }
     if ((d == 2 && nm[2] == "message" && key == "content") || (d == 2 && nm[2] == "attachment" && key == "prompt") || (d == 4 && key == "text" && ((nm[2] == "message" && nm[3] == "content") || (nm[2] == "attachment" && nm[3] == "prompt")))) {
-      if (substr(v, 1, 80) ~ /^( |\\[ntr])*(<|\\u003[cC])(wake|coordinator-relay)/) pj = 1
+      if (substr(v, 1, 80) ~ /^( |\\[ntr])*(<|\\u003[cC])(wake|coordinator-relay|relay from=)/) pj = 1
     }
     if (d == 1 && key == "type") ty = v
     else if (d == 2 && nm[2] == "origin" && key == "kind") kind = v
@@ -308,9 +337,12 @@ substr($0, length($0)) != "}" && !/[}][ \t\r]*$/ { next }
     if (at == "queued_command") out = out (pj ? "j" : "") (akind == "human" ? "h" : "p")
   } else if (ty == "user") {
     if (extra || res) next
-    if (pj) out = out "j"
+    if (pj || ps) out = out "j"
     if (kind != "") out = out (kind == "human" ? "h" : "p")
     else if (txt && !meta) out = out "h"
   } else if (ty == "assistant") out = out (wrap != "" ? wrap : (sr == "end_turn" ? "e" : "p"))
 }
-END { if (out != "") print head out }`
+END {
+  if (th != "") { if (ctitle != "") print th "c|" ctitle; if (stitle != "") print th "s|" stitle; if (prompt != "") print th "p|" prompt }
+  if (out != "" || th != "") print head out
+}`

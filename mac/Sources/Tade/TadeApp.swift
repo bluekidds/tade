@@ -27,6 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.appearance = NSAppearance(named: .darkAqua) // one dark theme app-wide (AC40.6)
         NSApp.activate(ignoringOtherApps: true)
+#if UITEST
+        UITestDriver.startIfAsked()
+#endif
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
@@ -35,8 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct TadeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var engine = Engine()
-    @AppStorage("menuBarIcon") private var menuBarIcon = true
-    @AppStorage("termFontSize") private var termFontSize = 13.0
+    @AppStorage("menuBarIcon", store: AppDefaults.store) private var menuBarIcon = true
+    @AppStorage("termFontSize", store: AppDefaults.store) private var termFontSize = 13.0
 
     var body: some Scene {
         WindowGroup(testInstanceTitle) {
@@ -44,6 +47,7 @@ struct TadeApp: App {
                 .environmentObject(engine)
                 .frame(minWidth: 720, minHeight: 560)
         }
+        .defaultAppStorage(AppDefaults.store)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New Agent…") { engine.showNew = true }.keyboardShortcut("n")
@@ -55,6 +59,7 @@ struct TadeApp: App {
                     .keyboardShortcut("y", modifiers: [.command, .shift]).disabled(!engine.canReplySelected)
                 Button("Link Host…") { engine.showLink = true }.keyboardShortcut("l", modifiers: [.command, .shift])
                 Divider()
+                Button("Find in Sidebar") { engine.findToken += 1 }.keyboardShortcut("f")
                 Button("Jump to…") { engine.showPalette = true }.keyboardShortcut("k")
                 Button("Message Agent…") { engine.showMessage = true }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Leave Terminal") { NSApp.keyWindow?.makeFirstResponder(nil) }.keyboardShortcut(".")
@@ -66,6 +71,13 @@ struct TadeApp: App {
                 Divider()
                 Toggle("Notifications", isOn: $engine.notifyEnabled)
                 Toggle("Menu Bar Icon", isOn: $menuBarIcon)
+            }
+            CommandMenu("Conversation") {
+                // No ⌘⌫ here: a menu would take the key from a terminal or a field. The sidebar reads it itself.
+                Button(engine.selectedIsConnection ? "Disconnect…" : "Close") { engine.closeSelected() }
+                    .disabled(!engine.canCloseSelected)
+                Button("Delete conversation…") { engine.deleteSelected() }
+                    .disabled(!engine.canDeleteSelected)
             }
             CommandMenu("Filter") {
                 ForEach(StatusFilter.allCases) { f in
@@ -89,18 +101,20 @@ struct TadeApp: App {
         MenuBarExtra(isInserted: $menuBarIcon) {
             MenuBarView().environmentObject(engine)
         } label: {
-            Image(systemName: engine.waiting.isEmpty ? "circle.grid.2x2" : "exclamationmark.circle.fill")
-            if !engine.waiting.isEmpty { Text("\(engine.waiting.count)") }
+            let waiting: Int = engine.waiting.count + engine.waitingElsewhere.count
+            Image(systemName: waiting == 0 ? "circle.grid.2x2" : "exclamationmark.circle.fill")
+            if waiting > 0 { Text("\(waiting)") }
         }
 
         Settings { SettingsView() } // ⌘, (AC-PHONESET)
+            .defaultAppStorage(AppDefaults.store)
     }
 }
 
 struct MenuBarView: View {
     @EnvironmentObject var engine: Engine
     var body: some View {
-        Text("\(engine.workingCount) working · \(engine.waiting.count) need you")
+        Text("\(engine.workingCount) working · \(needYou(engine.waiting.count + engine.waitingElsewhere.count))")
         Divider()
         ForEach(engine.waiting) { a in
             Button {
@@ -110,7 +124,15 @@ struct MenuBarView: View {
                 Label("\(a.stateWord): \(a.displayName)", systemImage: a.state == "error" ? "xmark.octagon.fill" : "exclamationmark.circle.fill")
             }
         }
-        if !engine.waiting.isEmpty { Divider() }
+        ForEach(engine.waitingElsewhere) { s in
+            Button {
+                engine.openElsewhere(s, focus: true)
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Label("Waiting: \(s.shownName)", systemImage: "exclamationmark.circle.fill")
+            }
+        }
+        if !engine.waiting.isEmpty || !engine.waitingElsewhere.isEmpty { Divider() }
         Button("Open tade") { NSApp.activate(ignoringOtherApps: true) }
         Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }

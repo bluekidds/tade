@@ -8,6 +8,9 @@ package main
 // target's windows but has its own "current window", so selecting the agent's window here never
 // changes what the user's own terminal or the TUI is looking at. `destroy-unattached` removes the
 // grouped session on detach/exit; the target session is never killed or renamed.
+// Every viewer is in the group of its target, so two things matter: termLocate never attaches to another
+// viewer's session (it is destroyed when that client leaves), and `has-session` heads the command
+// sequence, because `new-session -t <gone id>` would make a new group and start a shell in it.
 // Edge case: an agent shown on the `_ui` stage window is attached the same way (the viewer then also
 // sees that window's sidebar pane next to it); it works, it is just not pretty.
 
@@ -24,7 +27,9 @@ const termInfoSep = "|^|"
 // termTmuxArgs is the tmux command line (after the socket selector) that attaches a grouped viewer.
 func termTmuxArgs(p Pane, sessID, winID string, pid int) []string {
 	return []string{
-		"new-session", "-s", fmt.Sprintf("_tadeterm_%d", pid), "-t", sessID,
+		// a failure here drops the rest of the sequence
+		"has-session", "-t", sessID,
+		";", "new-session", "-s", fmt.Sprintf("_tadeterm_%d", pid), "-t", sessID,
 		";", "set-option", "destroy-unattached", "on",
 		";", "set-option", "status", "off",
 		";", "select-window", "-t", winID,
@@ -56,23 +61,45 @@ func termArgv(p Pane, sessID, winID string, pid int) []string {
 	return append(out, args...)
 }
 
-// termLocate asks the pane's tmux server which session and window it lives in.
+// paneHome picks, from "pane|session id|window id|session name" lines, the session and window a pane is
+// attached through. A `tade term` viewer is taken only when no other session holds the pane; the sidebar's
+// watch session never, since a viewer must not be grouped with it.
+func paneHome(lines, pane string) (sessID, winID string) {
+	for _, line := range strings.Split(lines, "\n") {
+		parts := strings.SplitN(line, termInfoSep, 4)
+		if len(parts) != 4 || parts[0] != pane || parts[1] == "" || parts[2] == "" || parts[3] == watchSession {
+			continue
+		}
+		viewer := strings.HasPrefix(parts[3], termSessPrefix)
+		if sessID == "" || !viewer {
+			sessID, winID = parts[1], parts[2]
+		}
+		if !viewer {
+			break
+		}
+	}
+	return sessID, winID
+}
+
+// termLocate asks the pane's tmux server which session and window it lives in. A pane is listed once per
+// session of its group, and once more where its window is linked (AC-PUSH).
 func termLocate(p Pane) (sessID, winID string, err error) {
-	const f = "#{session_id}" + termInfoSep + "#{window_id}"
+	// the session name goes last: it may contain the separator
+	const f = "#{pane_id}" + termInfoSep + "#{session_id}" + termInfoSep + "#{window_id}" + termInfoSep + "#{session_name}"
 	var out string
 	if !p.Ext {
-		out, err = tmux("display-message", "-p", "-t", p.ID, f)
+		out, err = tmux("list-panes", "-a", "-F", f)
 	} else {
-		out, err = runOn(p.Host, p.tmuxCmd("display-message", "-p", "-t", p.ID, f))
+		out, err = runOn(p.Host, p.tmuxCmd("list-panes", "-a", "-F", f))
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("cannot locate %s: %v", p.Name, err)
 	}
-	parts := strings.Split(strings.TrimSpace(out), termInfoSep)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", fmt.Errorf("cannot locate %s: unexpected tmux answer %q", p.Name, out)
+	sessID, winID = paneHome(out, p.ID)
+	if sessID == "" {
+		return "", "", fmt.Errorf("cannot locate %s: no tmux session holds pane %s", p.Name, p.ID)
 	}
-	return parts[0], parts[1], nil
+	return sessID, winID, nil
 }
 
 func cmdTerm(f flags) int {

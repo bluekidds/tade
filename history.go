@@ -553,7 +553,8 @@ func parseRemoteTade(out string) histTade {
 		case strings.HasPrefix(l, "PN|"):
 			f := strings.SplitN(l, "|", 3)
 			if len(f) == 3 {
-				if p, err := strconv.Atoi(f[1]); err == nil && p > 0 && f[2] != "" {
+				// a linked window is listed once per session: the copy of a viewer or the watch session is not its name
+				if p, err := strconv.Atoi(f[1]); err == nil && p > 0 && f[2] != "" && !strings.HasPrefix(f[2], termSessPrefix) {
 					t.panes[p] = f[2]
 				}
 			}
@@ -667,7 +668,7 @@ func filterHistory(items []histItem, query string, limit int) []histItem {
 	q := strings.ToLower(strings.TrimSpace(query))
 	out := []histItem{}
 	for _, it := range items {
-		if q != "" && !strings.Contains(strings.ToLower(it.Title+"\n"+it.Cwd+"\n"+it.Host), q) {
+		if q != "" && !strings.Contains(strings.ToLower(it.Title+"\n"+it.Cwd+"\n"+it.Host+"\n"+it.SessionID), q) {
 			continue
 		}
 		out = append(out, it)
@@ -791,6 +792,7 @@ func resumeMessageAlive(it histItem) string {
 type histResumeOpts struct {
 	Force bool   // resume although the transcript was written to in the last minute
 	Cwd   string // override the folder recorded in the transcript
+	Name  string // the agent's name (Undo of `tade close`)
 }
 
 func runHistoryResume(cfg Config, id, hostFlag string, w, ew io.Writer) (int, error) {
@@ -818,7 +820,9 @@ func runHistoryResumeOpts(cfg Config, id, hostFlag string, o histResumeOpts, w, 
 		fmt.Fprintln(ew, "tade: "+resumeMessageAlive(it))
 		return histExitAlive, nil
 	}
-	if !o.Force {
+	// one that tade closed and nobody has written to since needs no warning (AC-CLOSE)
+	closed, was := loadHidden().closed(it.rawHost, it.SessionID)
+	if !o.Force && !(was && it.UpdatedAt <= closed.At+2000) {
 		if m := resumeMessageRecent(it, time.Now()); m != "" {
 			fmt.Fprintln(ew, "tade: "+m)
 			return histExitAlive, nil
@@ -833,9 +837,15 @@ func runHistoryResumeOpts(cfg Config, id, hostFlag string, o histResumeOpts, w, 
 	if err := preflight(it.rawHost, it.Cwd); err != nil {
 		return 1, fmt.Errorf("%v; nothing started", err)
 	}
-	name, _, err := startResumed(cfg, it.rawHost, sessFile{SessionID: it.SessionID, Cwd: it.Cwd}, nil, false)
+	name, _, err := startResumed(cfg, it.rawHost, sessFile{SessionID: it.SessionID, Cwd: it.Cwd, Name: o.Name}, nil, false)
 	if err != nil {
 		return 1, fmt.Errorf("could not start the conversation: %v (by hand: claude --resume %s)", err, it.SessionID)
+	}
+	if was && closed.Tree != "" && isLocalHost(it.rawHost) { // its worktree stays the agent's own
+		if p, ok := findAgent(name); ok && p.Dir == closed.Tree {
+			setPaneOpt(p.ID, "tree", closed.Tree)
+			setPaneOpt(p.ID, "project", closed.Project)
+		}
 	}
 	fmt.Fprintln(w, name)
 	return 0, nil
@@ -843,9 +853,9 @@ func runHistoryResumeOpts(cfg Config, id, hostFlag string, o histResumeOpts, w, 
 
 func cmdHistoryResume(cfg Config, f flags) int {
 	if len(f.pos) != 2 {
-		return die(fmt.Errorf("usage: tade history resume <session_id> [--host H] [--cwd DIR] [--force]"))
+		return die(fmt.Errorf("usage: tade history resume <session_id> [--host H] [--cwd DIR] [--force] [--name NAME]"))
 	}
-	code, err := runHistoryResumeOpts(cfg, f.pos[1], f.get("host"), histResumeOpts{Force: f.on("force"), Cwd: f.get("cwd")}, os.Stdout, os.Stderr)
+	code, err := runHistoryResumeOpts(cfg, f.pos[1], f.get("host"), histResumeOpts{Force: f.on("force"), Cwd: f.get("cwd"), Name: f.get("name")}, os.Stdout, os.Stderr)
 	if err != nil {
 		return die(err)
 	}

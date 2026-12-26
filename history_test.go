@@ -497,6 +497,11 @@ func TestHistoryTadeAncestry(t *testing.T) {
 	if n, ok := r.agent(10); !ok || n != "work-85" {
 		t.Errorf("remote agent = %q %v", n, ok)
 	}
+	// a window linked into the sidebar's watch session is listed once per session, in name order: the real one counts
+	r = parseRemoteTade("PS|10|8\nPN|8|_pool\nPN|8|" + watchSession + "\n")
+	if n, ok := r.agent(10); !ok || n != "_pool" {
+		t.Errorf("watched pane = %q %v", n, ok)
+	}
 	if s := remoteHistScript(5, ""); !strings.Contains(s, "tade-remote") || !strings.Contains(s, "ps -axo pid=,ppid=") {
 		t.Error("remote script lacks the ancestry part")
 	}

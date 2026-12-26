@@ -371,7 +371,7 @@ func TestWatchSnapshotHasLoose(t *testing.T) {
 }
 
 func TestFooterHintsLoose(t *testing.T) {
-	if h := footerHints(hintCtx{Loose: true}, 80); !strings.Contains(h, "↵ protect") || strings.Contains(h, "reply") {
+	if h := footerHints(hintCtx{Loose: true}, 80); !strings.Contains(h, "↵ continue") || strings.Contains(h, "reply") {
 		t.Errorf("hint: %q", h)
 	}
 }
@@ -380,20 +380,20 @@ func TestSidebarLooseSection(t *testing.T) {
 	s := &Sidebar{cfg: loadConfig(), w: 60, h: 30, states: map[string]State{}, ctxs: map[string]Ctx{}, collapsed: map[string]bool{}}
 	s.build()
 	for _, r := range s.rows {
-		if strings.Contains(r.text, "NOT PROTECTED") {
+		if strings.Contains(r.text, "ELSEWHERE") {
 			t.Fatal("section must be hidden when N = 0")
 		}
 	}
-	s.loose = []looseRow{{Ref: "local/aaaaaaaa", Name: "proj", Host: "local", Risk: "window", Alive: true}}
+	s.loose = []looseRow{{Ref: "local/aaaaaaaa", Name: "proj", Host: "local", Risk: "window", Alive: true, Project: new(bool)}}
 	s.build()
 	hdr, rows := -1, 0
 	for i, r := range s.rows {
-		if strings.Contains(r.text, "NOT PROTECTED (1)") {
+		if strings.Contains(r.text, "ELSEWHERE (1)") {
 			hdr = i
 		}
-		if r.kind == rLoose {
+		if r.kind == rElse {
 			rows++
-			if !strings.Contains(r.text, "window close kills it") || !strings.Contains(r.text, "local") {
+			if !strings.Contains(r.text, "claude · Terminal window · local") || r.item.Risk != "window" {
 				t.Errorf("row text: %q", r.text)
 			}
 		}
@@ -401,10 +401,10 @@ func TestSidebarLooseSection(t *testing.T) {
 	if hdr < 0 || rows != 1 {
 		t.Fatalf("hdr=%d rows=%d", hdr, rows)
 	}
-	s.collapsed["loose"] = true
+	s.collapsed["elsewhere"] = true
 	s.build()
 	for _, r := range s.rows {
-		if r.kind == rLoose {
+		if r.kind == rElse {
 			t.Fatal("collapsed section still shows rows")
 		}
 	}

@@ -834,6 +834,24 @@ func waitReady(host, sid string) (status string, ready bool) {
 	}
 }
 
+// findDesktop resolves a ref of a live desktop-hosted session that has no Claude app entry.
+func findDesktop(target, hostFlag string) (remoteRow, bool) {
+	host, pid, sid, err := findLoose(target, savedHost(hostFlag))
+	if err != nil || sid == "" {
+		return remoteRow{}, false
+	}
+	rows, err := listLooseHost(host)
+	if err != nil {
+		return remoteRow{}, false
+	}
+	for _, l := range rows {
+		if l.Pid == pid && l.SessionID == sid && l.Alive && l.Entrypoint == "claude-desktop" && l.bridge == "" {
+			return remoteRow{Ref: l.Ref, Host: l.Host, Pid: l.Pid, SessionID: l.SessionID, Cwd: l.Cwd, Name: l.Name, Project: l.Project, rawHost: host}, true
+		}
+	}
+	return remoteRow{}, false
+}
+
 // notReady is part of both notes of takeover.
 const notReady = "is not ready for typing"
 
@@ -852,8 +870,14 @@ func runTakeover(cfg Config, target, hostFlag string, yes bool, w io.Writer, pro
 	fail := func(err error) (protectResult, error) { return protectResult{Code: 1}, err }
 	row, err := findRemote(target, hostFlag)
 	if err != nil {
-		return fail(err)
+		// hosted by the Claude desktop app without an entry in the Claude app (AC-ELSEWHERE)
+		r, ok := findDesktop(target, hostFlag)
+		if !ok {
+			return fail(err)
+		}
+		row = r
 	}
+	entry := row.BridgeID != ""
 	host, pid := row.rawHost, row.Pid
 	if row.CopyOf != "" {
 		return fail(fmt.Errorf("Claude started this conversation a second time; continue in %s; nothing changed", row.CopyOf))
@@ -870,7 +894,7 @@ func runTakeover(cfg Config, target, hostFlag string, yes bool, w io.Writer, pro
 	switch {
 	case sf.SessionID != row.SessionID:
 		return fail(otherConversation(sf, row.SessionID))
-	case !isRemoteSession(sessEntry{sf, true}):
+	case entry && !isRemoteSession(sessEntry{sf, true}), !entry && (sf.Entrypoint != "claude-desktop" || !isInteractive(sf)):
 		return fail(fmt.Errorf("pid %d is no longer a session started from Claude; nothing changed", pid))
 	case anc[pid]:
 		return fail(fmt.Errorf("cannot take over the session that runs this command"))
@@ -891,14 +915,22 @@ func runTakeover(cfg Config, target, hostFlag string, yes bool, w io.Writer, pro
 		}
 	}
 	if !yes {
-		fmt.Fprintf(w, "take over %s (pid %d on %s): the background copy stops, and the conversation continues here as a Tade agent (claude --resume %s --remote-control).\n",
-			row.Name, pid, hostLabel(host), shortSID(sf.SessionID))
-		fmt.Fprintln(w, "Messages from the Claude project that started it will very likely no longer arrive, although they look sent.")
+		flag := ""
+		if entry {
+			flag = " --remote-control"
+		}
+		fmt.Fprintf(w, "take over %s (pid %d on %s): the background copy stops, and the conversation continues here as a Tade agent (claude --resume %s%s).\n",
+			row.Name, pid, hostLabel(host), shortSID(sf.SessionID), flag)
+		if entry || row.Project == nil || *row.Project {
+			fmt.Fprintln(w, "Messages from the Claude project that started it will very likely no longer arrive, although they look sent.")
+		}
 		fmt.Fprintln(w, "Only --model, --effort and --remote-control are carried over; permission flags are not carried over, and the session starts in the permission mode that is the default on that machine, which may ask less or more than before.")
 		if sf.Status == "busy" || sf.Status == "shell" {
 			fmt.Fprintln(w, "It is working now: the work it is doing, background jobs included, is interrupted.")
 		}
-		fmt.Fprintln(w, "On your phone and on claude.ai it continues under a new entry. Do not use the old one.")
+		if entry {
+			fmt.Fprintln(w, "On your phone and on claude.ai it continues under a new entry. Do not use the old one.")
+		}
 		if sf.Entrypoint == "claude-desktop" {
 			fmt.Fprintln(w, "The Claude desktop app may start its own copy again when it gets a new message; close it there to avoid two copies.")
 		}
@@ -909,7 +941,9 @@ func runTakeover(cfg Config, target, hostFlag string, yes bool, w io.Writer, pro
 	if err != nil {
 		return fail(err)
 	}
-	kept = withRemoteControl(kept)
+	if entry {
+		kept = withRemoteControl(kept)
+	}
 	hand := "claude " + strings.Join(append([]string{"--resume", sf.SessionID}, kept...), " ")
 	time.Sleep(takeoverSettle)
 	other, err := sessionHolder(host, sf.SessionID)
@@ -920,7 +954,10 @@ func runTakeover(cfg Config, target, hostFlag string, yes bool, w io.Writer, pro
 		return fail(fmt.Errorf("original stopped, but Claude started it again (pid %d); nothing started, so there are never two copies", other))
 	}
 	sf.Name = row.Name
-	name, id, err := startResumed(cfg, host, sf, kept, false)
+	if row.autoName {
+		sf.Name = movedBase(row.title, sf.Cwd)
+	}
+	name, id, err := startResumed(cfg, host, sf, kept, false, entry)
 	if err != nil {
 		return fail(fmt.Errorf("original stopped, but the new session did not start: %v (start by hand: %s)", err, hand))
 	}

@@ -196,6 +196,9 @@ type scanResult struct {
 	Hidden int // panes dropped because they do not run an AI CLI (all=false)
 	Total  int // distinct panes found, excluding tade's own server
 	Err    error
+	// every pane found (hiddenKey), and whether the read broke off: what `tade hide` entries are checked against
+	All     map[string]bool
+	Partial bool
 }
 
 // scanHost lists external agent panes on one host. all=true includes non-AI panes.
@@ -213,7 +216,9 @@ func scanHost(host string, all bool) scanResult {
 	if err != nil && out == "" {
 		return scanResult{Err: err}
 	}
-	return parseScan(host, out, all)
+	r := parseScan(host, out, all)
+	r.Partial = err != nil
+	return r
 }
 
 func parseScan(host, out string, all bool) scanResult {
@@ -240,6 +245,13 @@ func parseScan(host, out string, all bool) scanResult {
 		}
 		seen[key] = true
 		r.Total++
+		if len(f) > 10 {
+			pid, _ := strconv.Atoi(f[10])
+			if r.All == nil {
+				r.All = map[string]bool{}
+			}
+			r.All[hiddenEnt{Host: host, Sock: sock, Pane: f[1], PID: pid}.key()] = true
+		}
 		kind := guessKind(f[5], f[6])
 		if kind == "" && !all {
 			r.Hidden++
@@ -355,6 +367,17 @@ func discoverAllScan(all bool) (out []Pane, hidden int, empty []string) {
 		}(i, h)
 	}
 	wg.Wait()
+	read := map[string]map[string]bool{}
+	for i, r := range rs {
+		if r.Err == nil && !r.Partial {
+			h := hosts[i]
+			if h == "local" {
+				h = ""
+			}
+			read[h] = r.All
+		}
+	}
+	pruneHidden(read)
 	for i, r := range rs {
 		out = append(out, r.Panes...)
 		hidden += r.Hidden
@@ -367,7 +390,31 @@ func discoverAllScan(all bool) (out []Pane, hidden int, empty []string) {
 			out[j], out[j-1] = out[j-1], out[j]
 		}
 	}
+	uniqueLinkNames(out)
 	return out, hidden, empty
+}
+
+// uniqueLinkNames: two tmux servers of one host may hold sessions of the same name. The first keeps the plain
+// name, the others say their socket, so that a ref (to stop or hide one) means one pane.
+func uniqueLinkNames(ps []Pane) {
+	sort.SliceStable(ps, func(i, j int) bool {
+		if ps[i].Name != ps[j].Name {
+			return ps[i].Name < ps[j].Name
+		}
+		return ps[i].Sock < ps[j].Sock
+	})
+	used := map[string]bool{}
+	for i := range ps {
+		n := ps[i].Name
+		if used[n] {
+			n += "@" + cleanName(filepath.Base(ps[i].Sock))
+			for k, base := 2, n; used[n]; k++ {
+				n = fmt.Sprintf("%s-%d", base, k)
+			}
+			ps[i].Name = n
+		}
+		used[ps[i].Name] = true
+	}
 }
 
 func (p Pane) tmuxCmd(args ...string) string {
@@ -800,12 +847,17 @@ func hostTest(h string) int {
 const paneListFmt = "|^|#{pane_id}|^|#{session_name}|^|#{window_index}|^|#{pane_index}|^|#{pane_current_command}|^|#{pane_title}|^|#{pane_current_path}|^|#{@tade_name}|^|#{pane_dead}|^|#{pane_pid}"
 
 // localSocketDirs lists the tmux socket directories to visit, resolved and de-duplicated
-// (on macOS /tmp is a symlink to /private/tmp).
+// (on macOS /tmp is a symlink to /private/tmp). TADE_TMUX_DIR, when set, is the only one, so that a test
+// instance never lists the person's real sessions.
 func localSocketDirs() []string {
 	u := strconv.Itoa(os.Getuid())
 	var out []string
 	seen := map[string]bool{}
-	for _, d := range []string{filepath.Join(envOr("TMUX_TMPDIR", "/tmp"), "tmux-"+u), "/private/tmp/tmux-" + u, "/tmp/tmux-" + u} {
+	dirs := []string{filepath.Join(envOr("TMUX_TMPDIR", "/tmp"), "tmux-"+u), "/private/tmp/tmux-" + u, "/tmp/tmux-" + u}
+	if d := os.Getenv("TADE_TMUX_DIR"); d != "" {
+		dirs = []string{d}
+	}
+	for _, d := range dirs {
 		r, err := filepath.EvalSymlinks(d)
 		if err != nil || seen[r] {
 			continue
@@ -861,7 +913,15 @@ func sockAlive(path string) bool {
 // discoverLocal is the in-process equivalent of discoverScript for this machine: no sh, no stale-socket
 // tmux spawns, and the live servers are queried in parallel. Output format is identical (sorted, unique).
 func discoverLocal() string {
-	socks := liveSockets(localSocketDirs())
+	var socks []string
+	for _, sk := range liveSockets(localSocketDirs()) {
+		if filepath.Base(sk) != socket() { // tade's own server is not "outside": parseScan would drop it
+			socks = append(socks, sk)
+		}
+	}
+	if len(socks) == 0 {
+		return ""
+	}
 	res := make([]string, len(socks))
 	var wg sync.WaitGroup
 	for i, sk := range socks {

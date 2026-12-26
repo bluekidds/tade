@@ -100,7 +100,7 @@ struct WallSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: Space.md) {
                 Text("Wall").font(.title3.weight(.semibold)).foregroundStyle(Theme.text)
-                Text("\(t.count) agents · \(t.needs) need you · \(t.working) working")
+                Text("\(t.count) agents · \(needYou(t.needs)) · \(t.working) working")
                     .font(.callout.monospacedDigit()).foregroundStyle(Theme.muted)
                 Spacer()
                 Text("⌥⌘Y Yes · ⌥⌘N No").font(.system(size: Theme.fSecondary)).foregroundStyle(Theme.muted)
@@ -224,7 +224,7 @@ struct WallTile: View {
         // Not a Button: it holds inline Yes / No buttons, and nested buttons would swallow each other's clicks.
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                StateIcon(state: agent.state, pulse: true)
+                StateIcon(state: agent.iconState, pulse: true)
                 Text(agent.displayName).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.text).lineLimit(1)
                 Text(agent.stateWord).font(.system(size: Theme.fSecondary, weight: .semibold)).foregroundStyle(stateColor(agent.state)).lineLimit(1)
                 Spacer(minLength: 4)

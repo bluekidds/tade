@@ -381,32 +381,21 @@ func TestOneRowSwiftSources(t *testing.T) {
 			t.Errorf("%s is back", gone)
 		}
 	}
-	chat, term, engine, views := src["RemoteChat.swift"], src["Terminal.swift"], src["Engine.swift"], src["Views.swift"]
-	for _, w := range []string{`Button("Move to Tade")`, `Button("Open in browser")`, `.disabled(moving || projectHeld)`,
-		"session.project != false", "This one is read-only. Move it to Tade to type.",
-		"A Claude project runs this one. Moving it would cut the project off.",
-		"The old entry was used again, so Claude started a second copy. Continue in \\(session.copyOf).",
-		"engine.select(session.copyOf, focus: true)", "takesKeyboard: true", `addButton(withTitle: "Move")`,
-		`addButton(withTitle: "Cancel")`, `move.keyEquivalent = ""`, `cancel.keyEquivalent = "\r"`,
-		"Last step: archive the old entry", "in the Claude app.", `Button("Show it")`, `Button("Done")`,
-		"UserDefaults.standard.set(items", `link.hasPrefix("https://claude.ai/code/")`,
-		"archive the old one by hand in the Claude app", "that starts a second copy", "is interrupted"} {
+	// AC-ELSEWHERE replaced the read-only line and the "Move to Tade" window (see elsewhere_mac_test.go)
+	chat, engine, views := src["Elsewhere.swift"], src["Engine.swift"], src["Views.swift"]
+	for _, w := range []string{"Last step: archive the old entry", "in the Claude app.", `Button("Show it")`,
+		`Button("Done")`, "AppDefaults.store.set(items", `link.hasPrefix("https://claude.ai/code/")`} {
 		if !strings.Contains(chat, w) {
-			t.Errorf("RemoteChat.swift lacks %q", w)
+			t.Errorf("Elsewhere.swift lacks %q", w)
 		}
 	}
-	// the only way to `tade takeover` is the button, after the confirmation; typing only counts
-	if n := strings.Count(chat, "mover.move("); n != 1 {
-		t.Errorf("move is called in %d places", n)
+	if w := "The old entry was used again, so Claude started a second copy. Continue in \\(session.copyOf)."; !strings.Contains(src["ElsewhereViews.swift"], w) {
+		t.Errorf("ElsewhereViews.swift lacks %q", w)
 	}
-	orInOrder(t, "move()", chat, "func move(_ session: RemoteSession", "session.project != false",
-		"if !TakeoverAction.confirm(session) { return }", "TakeoverAction.run(session")
-	orInOrder(t, "typedKey", chat, "private var typedKey", "count.wrappedValue += 1 }")
-	orInOrder(t, "swallowed", term, "private func swallowed", `== "v"`, "typed()", "return true")
 	orInOrder(t, "DetailView", views, "topBar", "MoveReminderLine(agent: agent.name)", "terminalArea")
-	for _, w := range []string{"forKey: .project", `copyOf = "copy_of"`, `return "Second copy"`} {
-		if !strings.Contains(engine, w) {
-			t.Errorf("Engine.swift lacks %q", w)
+	for _, w := range []string{"forKey: .project", `copyOf = "copy_of"`} {
+		if !strings.Contains(chat, w) && !strings.Contains(engine, w) {
+			t.Errorf("Swift sources lack %q", w)
 		}
 	}
 }
@@ -572,9 +561,12 @@ func TestOneRowReuseOnAHost(t *testing.T) {
 	}
 	sh(tm + "set-option -g remain-on-exit on; " + tm + "respawn-pane -k -t =claude-proj: true")
 	eventually(t, "finished", func() bool { return strings.TrimSpace(sh(tm+"list-panes -a -F '#{pane_dead}'")) == "1" })
+	// the host's own sidebar links the window into its watch session, which tmux lists first
+	sh(tm + "new-session -d -s " + watchSession + " 'sleep 60'; " + tm + "link-window -k -d -s =claude-proj: -t =" + watchSession + ":0")
 	if s, p := parseReused(sh(remoteReuseScript(dir, sidA, "sleep 60"))); s != "claude-proj" || p == "" {
 		t.Fatalf("not reused: %q %q", s, p)
 	}
+	sh(tm + "kill-session -t =" + watchSession)
 	if out := sh(tm + "list-panes -a -F '#{session_name} #{pane_dead}'"); strings.TrimSpace(out) != "claude-proj 0" {
 		t.Errorf("panes: %q", out)
 	}

@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 // flagRe is what a flag looks like; anything else that starts with a dash ("- first item") is text.
 var flagRe = lazyRe(`(?s)^--?[A-Za-z][A-Za-z0-9-]*(=.*)?$`)
@@ -31,7 +31,7 @@ type flags struct {
 
 var boolFlags = map[string]bool{"json": true, "yolo": true, "bg": true, "worktree": true, "w": true, "all": true,
 	"follow": true, "focus": true, "fg": true, "ansi": true, "help": true, "h": true, "p": false,
-	"once": true, "push": true, "force": true, "public": true, "test": true, "watch": true, "raw": true, "wait": true, "print": true, "summary": true, "recent": true, "yes": true, "phone": true, "project": true}
+	"once": true, "push": true, "force": true, "public": true, "test": true, "watch": true, "raw": true, "wait": true, "print": true, "summary": true, "recent": true, "yes": true, "phone": true, "project": true, "linked": true, "list": true}
 
 func parse(args []string) flags {
 	f := flags{vals: map[string]string{}}
@@ -198,7 +198,7 @@ func attach(cfg Config) int {
 		return die(err)
 	}
 	if insideTade() {
-		_, _ = tmux("switch-client", "-t", uiSession)
+		switchUserClient(uiSession)
 		return 0
 	}
 	tm, err := exec.LookPath("tmux")
@@ -229,8 +229,12 @@ func usage() {
   tade takeover <ref> [--host H] [--yes] [--project]
                                 stop its background copy and continue it here (claude --resume <id> --remote-control);
                                 refused when a Claude project runs it (--project: do it anyway, cutting the project off)
+  tade elsewhere [--host H] [--json]   every conversation outside tade (Claude for now), one row each (with "why" when it
+                                can not be continued here)
+  tade continue <ref> [--draft TEXT] [--yes] [--json]   move one of them here: asks first (nothing happens without
+                                --yes). --draft puts TEXT into the new input line without sending it.
   tade history [query] [--host H] [--json] [--limit N]   past Claude conversations (this Mac + saved hosts), newest first
-  tade history resume <session_id> [--host H] [--cwd DIR] [--force]   continue one inside Tade (refuses if it is open somewhere: exit 3)
+  tade history resume <session_id> [--host H] [--cwd DIR] [--force] [--name n]   continue one inside Tade (refuses if it is open somewhere: exit 3)
   tade focus <ref|agent>        bring that session's own window to the front (macOS Terminal / iTerm2)
   tade protect <ref|pid> [--host H] [--yes]   move such a session into tmux: stops the original (SIGTERM only) and
                                 runs claude --resume <id> as a normal tade agent; an ended one is just resumed
@@ -240,6 +244,16 @@ func usage() {
   tade broadcast "msg"          message every live agent
   tade inbox [name] [--all]     read messages
   tade show <agent> [--focus]   put an agent in the stage   ·   tade kill <agent>
+  tade close <agent|ref> [--yes] [--pid N] [--json]   put a conversation away: ends the agent, the conversation
+                                stays in Past conversations. Nothing happens without --yes; when it has to ask,
+                                give the --pid of the question too.
+  tade delete <agent|ref|session id> [--host H] [--yes] [--pid N] [--json]   delete a conversation: closes it and
+                                moves its files to the Trash of the machine that holds them. Asks first.
+  tade kill --linked <agent> [--yes]   close an agent tade did not start: asks first (nothing happens without
+                                --yes), then SIGTERM to that process only; the shell and the session stay
+  tade hide <agent|ref> | unhide <agent|ref>|--all | hide --list
+                                remove from the list (and its alerts) without closing: it keeps running;
+                                <ref> is one of tade elsewhere / rc / loose, as for kill --linked
   tade diff [agent]             git diff of an agent's dir   ·   tade stats   (memory)
   tade vault set <name> --env VAR --agents claude,codex     (value read from stdin/tty)
   tade vault ls | rm <name> | check <agent>
@@ -361,6 +375,10 @@ func run(args []string) int {
 		return cmdFollow(f)
 	case "takeover":
 		return cmdTakeover(cfg, f)
+	case "elsewhere":
+		return cmdElsewhere(f)
+	case "continue":
+		return cmdContinue(cfg, f)
 	case "history":
 		return cmdHistory(cfg, f)
 	case "focus":
@@ -424,7 +442,18 @@ func run(args []string) int {
 		if err := show(id, f.on("focus")); err != nil {
 			return die(err)
 		}
+	case "close":
+		return cmdClose(cfg, f)
+	case "delete":
+		return cmdDelete(cfg, f)
+	case "hide":
+		return cmdHide(f)
+	case "unhide":
+		return cmdUnhide(f)
 	case "kill", "rm":
+		if f.on("linked") {
+			return cmdKillLinked(f)
+		}
 		for _, n := range f.pos {
 			if p, ok := findAgent(n); ok {
 				if p.Ext && p.Owned {
@@ -435,6 +464,7 @@ func run(args []string) int {
 				}
 				if p.Ext {
 					fmt.Fprintln(os.Stderr, "tade: not killing", n, "— it is your own tmux session (only its viewer is closed)")
+					fmt.Fprintln(os.Stderr, "      to close the agent in it: tade close", n)
 					continue
 				}
 				if err := killAgent(p); err != nil {
@@ -663,16 +693,29 @@ type agentRow struct {
 	Tree    string `json:"worktree,omitempty"`
 	Title   string `json:"title"`
 	Ctx     Ctx    `json:"ctx"` // pct/cost/weekly = -1 when unknown
+	// AC-MOVED: a claude agent's current conversation, only when its session file says so
+	SessionID string `json:"session_id,omitempty"`
 	// AC30: for UIs that group/sort at a glance. group = "<host>/<project>"; attention = needs_you|working|idle
 	// (rank 0|1|2, lower = more urgent).
 	Group         string `json:"group"`
 	Attention     string `json:"attention"`
 	AttentionRank int    `json:"attention_rank"`
+	// AC-LINKSTOP: a `claude remote-control` server is a connection; children = conversations running
+	// through it (absent = unknown). hidden = left out of lists with `tade hide`.
+	Server   bool `json:"server,omitempty"`
+	Children *int `json:"children,omitempty"`
+	Hidden   bool `json:"hidden,omitempty"`
 }
 
 func toRow(a Pane, st State, c Ctx) agentRow {
-	return agentRow{a.Name, a.Kind, a.Role, a.Model, st.String(), a.Mode, a.Dir, a.Project, hostLabel(a.Host), a.Ext, a.Owned, a.Pinned, a.Tree, a.Title, c,
-		groupPath(a), attnName(st), attnRank(st)}
+	server := isServer(a, c)
+	if server { // a connection never works and never needs you
+		st = Idle
+	}
+	c.RCPids = ""
+	return agentRow{Name: a.Name, Agent: a.Kind, Role: a.Role, Model: a.Model, State: st.String(), Mode: a.Mode, Dir: a.Dir,
+		Project: a.Project, Host: hostLabel(a.Host), Ext: a.Ext, Owned: a.Owned, Pinned: a.Pinned, Tree: a.Tree, Title: a.Title,
+		Ctx: c, Group: groupPath(a), Attention: attnName(st), AttentionRank: attnRank(st), Server: server}
 }
 
 func cmdAgents(cfg Config, asJSON bool) int {
@@ -689,8 +732,24 @@ func cmdAgents(cfg Config, asJSON bool) int {
 	t1 := time.Now()
 	tr.RefreshCtx(as, time.Now(), true)
 	trace("RefreshCtx", t1)
+	hid := loadHidden()
+	ctxs := make([]Ctx, len(as))
+	servers := map[string]bool{} // hosts with a connection: their session files are read only then
 	for i, a := range as {
-		rows = append(rows, toRow(a, sts[i], tr.Ctx(a).roundedCost()))
+		ctxs[i] = tr.Ctx(a).roundedCost()
+		rows = append(rows, toRow(a, sts[i], ctxs[i]))
+		rows[i].Hidden, rows[i].SessionID = hid.has(a), tr.SessionID(a)
+		if rows[i].Server {
+			servers[a.Host] = true
+		}
+	}
+	if len(servers) > 0 {
+		remote, read := readSessionsOf(servers)
+		for i, a := range as {
+			if rows[i].Server {
+				rows[i].Children = childCount(a, ctxs[i], remote, read)
+			}
+		}
 	}
 	if asJSON {
 		b, _ := json.MarshalIndent(rows, "", "  ")
@@ -698,10 +757,22 @@ func cmdAgents(cfg Config, asJSON bool) int {
 		return 0
 	}
 	var tbl [][]string
+	hidden := 0
 	for _, r := range rows {
-		tbl = append(tbl, []string{r.Name, r.Agent, r.Role, r.Model, r.State, r.Mode, r.Title, r.Dir})
+		if r.Hidden {
+			hidden++
+			continue
+		}
+		state := r.State
+		if r.Server {
+			state = connWords(r.Children)
+		}
+		tbl = append(tbl, []string{r.Name, r.Agent, r.Role, r.Model, state, r.Mode, r.Title, r.Dir})
 	}
-	printTable(os.Stdout, "", []string{"NAME", "AGENT", "ROLE", "MODEL", "STATE", "MODE", "TITLE", "DIR"}, tbl, []int{40, 12, 12, 16, 10, 12, 40})
+	printTable(os.Stdout, "", []string{"NAME", "AGENT", "ROLE", "MODEL", "STATE", "MODE", "TITLE", "DIR"}, tbl, []int{40, 12, 12, 16, 32, 12, 40})
+	if hidden > 0 {
+		fmt.Printf("%d hidden (tade hide --list)\n", hidden)
+	}
 	return 0
 }
 
@@ -748,11 +819,21 @@ func cmdWatch(cfg Config, every time.Duration, all bool) int {
 		for i := range sts {
 			sts[i] = parentState(panes[i], sts[i], busy)
 		}
+		hid, read := loadHidden(), lf.readHosts()
 		for i, a := range panes {
-			rows = append(rows, toRow(a, sts[i], tr.Ctx(a).roundedCost()))
+			if !tr.Known(a) {
+				continue
+			}
+			c := tr.Ctx(a).roundedCost()
+			row := toRow(a, sts[i], c)
+			row.Hidden, row.SessionID = hid.has(a), tr.SessionID(a)
+			if row.Server {
+				row.Children = childCount(a, c, remote, read)
+			}
+			rows = append(rows, row)
 		}
 		ms, _ := readInbox("you")
-		if enc.Encode(map[string]any{"server": err == nil, "agents": rows, "inbox": len(ms), "ts": now.Unix(), "budget": budgetForWatch(rows, now), "loose": lf.snapshot(), "remote": remote}) != nil {
+		if enc.Encode(map[string]any{"server": err == nil, "agents": rows, "inbox": len(ms), "ts": now.Unix(), "budget": budgetForWatch(rows, now), "loose": lf.snapshot(), "remote": remote, "elsewhere": lf.elsewhere(hid)}) != nil {
 			return 0 // reader went away
 		}
 		timer := time.NewTimer(every)
@@ -918,7 +999,7 @@ func welcomeText(w int) string {
 		"h  headless one-shot (-p)",
 		"f  flow: opus spec → sonnet code → haiku commit",
 		"↵  focus agent     m  message (bus)",
-		"/  filter   d  diff   i  inbox   P  pin   x  kill",
+		"/  filter   d  diff   i  inbox   P  pin   x  close",
 		"?  action menu   D  dense   H  hide idle   q  detach",
 	}
 	var b strings.Builder

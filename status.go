@@ -38,14 +38,54 @@ var waitingRes = sync.OnceValue(func() []*regexp.Regexp {
 	})
 })
 
+// compiled keeps the patterns of the agent definitions: they are asked for on every capture.
+var compiled sync.Map // pattern -> *regexp.Regexp, nil if it does not compile
+
 func compileAll(ps []string) []*regexp.Regexp {
 	var out []*regexp.Regexp
 	for _, p := range ps {
-		if r, err := regexp.Compile(p); err == nil {
+		v, ok := compiled.Load(p)
+		if !ok {
+			r, err := regexp.Compile(p)
+			if err != nil {
+				r = nil
+			}
+			v, _ = compiled.LoadOrStore(p, r)
+		}
+		if r := v.(*regexp.Regexp); r != nil {
 			out = append(out, r)
 		}
 	}
 	return out
+}
+
+// waitingSeen remembers whether a screen line matches a built-in waiting pattern. Most lines of a busy screen
+// (rules, box, footer) are the same from one capture to the next, and trying every pattern on them was the
+// largest part of reading a screen.
+var waitingSeen = struct {
+	sync.Mutex
+	m map[string]bool
+}{m: map[string]bool{}}
+
+const waitingSeenMax = 512
+
+func builtinWaiting(line string) bool {
+	waitingSeen.Lock()
+	defer waitingSeen.Unlock()
+	hit, ok := waitingSeen.m[line]
+	if !ok {
+		for _, r := range waitingRes() {
+			if r.MatchString(line) {
+				hit = true
+				break
+			}
+		}
+		if len(waitingSeen.m) >= waitingSeenMax {
+			clear(waitingSeen.m)
+		}
+		waitingSeen.m[strings.Clone(line)] = hit // not a slice that keeps the whole capture alive
+	}
+	return hit
 }
 
 func tail(text string, n int) string {
@@ -110,19 +150,16 @@ func waitingAt(text string, def AgentDef, cur curInfo) bool {
 	if last < 0 {
 		return false
 	}
-	res := append(append([]*regexp.Regexp{}, waitingRes()...), compileAll(def.Waiting)...)
+	res := compileAll(def.Waiting)
 	seen := 0
 	for m := last; m >= 0 && seen < 12; m-- {
 		if strings.TrimSpace(lines[m]) == "" {
 			continue
 		}
 		seen++
-		hit := false
-		for _, r := range res {
-			if r.MatchString(lines[m]) {
-				hit = true
-				break
-			}
+		hit := builtinWaiting(lines[m])
+		for i := 0; !hit && i < len(res); i++ {
+			hit = res[i].MatchString(lines[m])
 		}
 		if !hit {
 			continue
@@ -243,13 +280,17 @@ type Tracker struct {
 	repAt  map[string]int64  // last reply stamp seen per pane
 	repOld map[string]uint64 // screen hash right before that reply
 	act    map[string]activity
+	memo   map[string]screenMemo // the last screen evaluated per pane (AC-PUSH)
+	// samePaint > 0 (the sidebar while it captures on output): transcript changes closer than this are one
+	// change, as they were to the 1.2 s polling.
+	samePaint time.Duration
 
 	cacheOnce sync.Once
 }
 
 // newTracker is cheap: the persistent cost cache is loaded on first use (AC29 lazy init).
 func newTracker() *Tracker {
-	return &Tracker{last: map[string]uint64{}, change: map[string]time.Time{}, state: map[string]State{}, sc: map[string]Ctx{}, tl: map[string]string{}, cm: newCtxMgr(), repAt: map[string]int64{}, repOld: map[string]uint64{}, act: map[string]activity{}}
+	return &Tracker{last: map[string]uint64{}, change: map[string]time.Time{}, state: map[string]State{}, sc: map[string]Ctx{}, tl: map[string]string{}, cm: newCtxMgr(), repAt: map[string]int64{}, repOld: map[string]uint64{}, act: map[string]activity{}, memo: map[string]screenMemo{}}
 }
 
 // Tail is the last few non-empty lines seen in the pane at the last Poll.
@@ -262,6 +303,7 @@ func (t *Tracker) ensureCache() {
 func (t *Tracker) Update(p Pane, cfg Config, now time.Time) State {
 	if p.Dead {
 		delete(t.sc, p.key())
+		delete(t.memo, p.key())
 		if p.Exit == 0 {
 			return Done
 		}
@@ -309,13 +351,24 @@ const (
 func (t *Tracker) updateText(p Pane, cfg Config, now time.Time, text string, meta capMeta) State {
 	k := p.key()
 	if text == "" && !meta.Known {
+		if _, ok := t.memo[k]; !ok && t.memo != nil {
+			t.memo[k] = screenMemo{kind: p.Kind, changed: now} // a blank screen so far (ctx scans, AC-PUSH9)
+		}
 		return t.state[k] // failed capture: keep the state and the baseline
 	}
-	t.sc[k] = parseScreenCtx(p.Kind, text)
-	t.tl[k] = tail(text, 8) // reuses the batched capture: no extra tmux call
 	h := fnv.New64a()
 	h.Write([]byte(text))
 	sum := h.Sum64()
+	m, seen := t.memo[k]
+	if seen && m.sum == sum && m.kind == p.Kind && m.meta == meta && (m.due.IsZero() || now.Before(m.due)) {
+		return t.state[k] // same screen, and no time rule is due: the same answer
+	}
+	if !seen || m.sum != sum {
+		m.changed = now
+	}
+	m.sum, m.kind, m.meta, m.text = sum, p.Kind, meta, text
+	t.sc[k] = parseScreenCtx(p.Kind, text)
+	t.tl[k] = tail(text, 8) // reuses the batched capture: no extra tmux call
 	old, had := t.last[k]
 	t.last[k] = sum
 	a := t.act[k]
@@ -344,7 +397,8 @@ func (t *Tracker) updateText(p Pane, cfg Config, now time.Time, text string, met
 			}
 		}
 		trans = tail(strings.Join(above, "\n"), transLines)
-		if a.claude && a.trans != trans && !redraw {
+		onePaint := t.samePaint > 0 && !a.changed.IsZero() && now.Sub(a.changed) < t.samePaint
+		if a.claude && a.trans != trans && !redraw && !onePaint {
 			if !a.changed.IsZero() && now.Sub(a.changed) <= burstGap {
 				a.burst = now
 			}
@@ -364,6 +418,8 @@ func (t *Tracker) updateText(p Pane, cfg Config, now time.Time, text string, met
 	// A reply sent through tade: working at once, and no waiting detection until the screen changes or 5 s pass.
 	if at := t.repAt[k]; at > 0 && now.UnixMilli()-at < replySuppress.Milliseconds() && now.UnixMilli() >= at && sum == t.repOld[k] {
 		t.state[k] = Working
+		m.due = nextDue(now, time.UnixMilli(at).Add(replySuppress), a.resized.Add(activeFor))
+		t.memo[k] = m
 		return Working
 	}
 	recent := now.Sub(t.change[k]) < activeFor
@@ -372,5 +428,31 @@ func (t *Tracker) updateText(p Pane, cfg Config, now time.Time, text string, met
 	}
 	s := classifyAt(text, cfg.Agents[p.Kind], recent, curInfo{Known: meta.Known, Idx: meta.CurIdx})
 	t.state[k] = s
+	m.due = nextDue(now, t.change[k].Add(activeFor), a.burst.Add(activeFor), a.resized.Add(activeFor))
+	t.memo[k] = m
 	return s
 }
+
+// screenMemo lets updateText skip a screen it has already judged.
+type screenMemo struct {
+	sum     uint64
+	kind    string
+	text    string
+	meta    capMeta
+	due     time.Time // when a time rule can change the state; zero = never
+	changed time.Time // when the text last changed
+}
+
+// nextDue is the earliest of the times that are still ahead.
+func nextDue(now time.Time, ts ...time.Time) time.Time {
+	var out time.Time
+	for _, t := range ts {
+		if t.After(now) && (out.IsZero() || t.Before(out)) {
+			out = t
+		}
+	}
+	return out
+}
+
+// due is when the state of a pane can change without its screen changing.
+func (t *Tracker) due(key string) time.Time { return t.memo[key].due }

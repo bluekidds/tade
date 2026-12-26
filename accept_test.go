@@ -69,9 +69,14 @@ func setup(t *testing.T) *env {
 	e.vars = append(cleanTmuxEnv(), "PATH="+bindir+":"+os.Getenv("PATH"), "TADE_HOME="+home,
 		"TADE_SOCKET=tadetest"+strconv.Itoa(os.Getpid()), "TADE_VAULT=file", "TADE_VAULT_PASS=testpass",
 		"ANTHROPIC_API_KEY=", "XAI_API_KEY=")
+	// look for outside sessions only where this test's tmux puts its sockets, never at the person's own
+	e.vars = append(e.vars, "TADE_TMUX_DIR="+socketDir(envOr("TMUX_TMPDIR", "/tmp")))
 	t.Cleanup(func() { e.run("kill-server") })
 	return e
 }
+
+// socketDir is where tmux keeps its sockets under TMUX_TMPDIR=tmp.
+func socketDir(tmp string) string { return filepath.Join(tmp, "tmux-"+strconv.Itoa(os.Getuid())) }
 
 func (e *env) run(args ...string) string {
 	c := exec.Command(e.bin, args...)
